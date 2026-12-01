@@ -1,10 +1,16 @@
 package http2_test
 
 import (
+	"bufio"
+	"bytes"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/WhileEndless/go-rawhttp/pkg/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestTextToFrames(t *testing.T) {
@@ -229,6 +235,89 @@ func TestFramesToText(t *testing.T) {
 	}
 }
 
+func TestFramesToTextOrderedFields(t *testing.T) {
+	converter := http2.NewConverter()
+	t.Run("response blocks", func(t *testing.T) {
+		frames := []http2.Frame{
+			&http2.HeadersFrame{Fields: []hpack.HeaderField{
+				{Name: ":status", Value: "103"},
+				{Name: "link", Value: "</style.css>; rel=preload"},
+			}},
+			&http2.HeadersFrame{
+				Headers: map[string]string{":status": "404", "set-cookie": "old"},
+				Fields: []hpack.HeaderField{
+					{Name: ":status", Value: "200"},
+					{Name: "set-cookie", Value: "id=one; Path=/"},
+					{Name: "set-cookie", Value: "id=two; Path=/account"},
+				},
+			},
+			&http2.DataFrame{Data: []byte("a\x00b")},
+			&http2.HeadersFrame{Fields: []hpack.HeaderField{
+				{Name: "x-end", Value: "first"},
+				{Name: "x-end", Value: "second"},
+			}, EndStream: true},
+		}
+		got, err := converter.FramesToText(frames, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(bytes.NewReader(got))
+		hint, err := http.ReadResponse(reader, nil)
+		if err != nil || hint.StatusCode != 103 || hint.Header.Get("Link") != "</style.css>; rel=preload" {
+			t.Fatalf("interim response=%v error=%v", hint, err)
+		}
+		hint.Body.Close()
+		resp, err := http.ReadResponse(reader, nil)
+		if err != nil {
+			t.Fatalf("parse final response: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 || string(body) != "a\x00b" ||
+			!slices.Equal(resp.Header.Values("Set-Cookie"), []string{"id=one; Path=/", "id=two; Path=/account"}) ||
+			!slices.Equal(resp.Trailer.Values("X-End"), []string{"first", "second"}) {
+			t.Fatalf("status=%d cookies=%q trailers=%q body=%q error=%v", resp.StatusCode, resp.Header["Set-Cookie"], resp.Trailer["X-End"], body, err)
+		}
+	})
+	t.Run("request line", func(t *testing.T) {
+		frames := []http2.Frame{&http2.HeadersFrame{Fields: []hpack.HeaderField{
+			{Name: ":method", Value: "GET"},
+			{Name: ":path", Value: "/a%2Fb?x=one+two"},
+			{Name: ":scheme", Value: "https"},
+			{Name: ":authority", Value: "example.com"},
+			{Name: "x-test", Value: "one"},
+			{Name: "x-test", Value: "two"},
+		}, EndStream: true}}
+		got, err := converter.FramesToText(frames, true)
+		const want = "GET /a%2Fb?x=one+two HTTP/2\r\nHost: example.com\r\nX-Test: one\r\nX-Test: two\r\n\r\n"
+		if err != nil || string(got) != want {
+			t.Fatalf("request=%q error=%v", got, err)
+		}
+	})
+}
+
+func TestConnectAuthorityForm(t *testing.T) {
+	const authority = "[2001:db8::1]:443"
+	const input = "CONNECT " + authority + " HTTP/1.1\r\nHost: old.example\r\n\r\n"
+	c := http2.NewConverter()
+	frames, err := c.TextToFrames([]byte(input), 1)
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("frames=%v error=%v", frames, err)
+	}
+	head := frames[0].(*http2.HeadersFrame)
+	want := []hpack.HeaderField{{Name: ":method", Value: "CONNECT"}, {Name: ":authority", Value: authority}}
+	if !slices.Equal(head.Fields, want) || !head.EndStream {
+		t.Fatalf("header frame=%+v", head)
+	}
+	text, err := c.FramesToText(frames, true)
+	if err != nil || string(text) != "CONNECT "+authority+" HTTP/2\r\nHost: "+authority+"\r\n\r\n" {
+		t.Fatalf("formatted request=%q error=%v", text, err)
+	}
+	if _, err := c.TextToFrames([]byte("CONNECT / HTTP/1.1\r\nHost: test.example\r\n\r\n"), 1); err == nil {
+		t.Fatal("accepted an invalid CONNECT target")
+	}
+}
+
 func TestHPACKEncoding(t *testing.T) {
 	converter := http2.NewConverter()
 
@@ -282,4 +371,43 @@ func compareHTTPText(got, want string) bool {
 	// For headers, we'd need to parse and compare sets
 	// For simplicity in tests, we'll do basic comparison
 	return true
+}
+
+func TestHPACKRetainedBlocks(t *testing.T) {
+	converter := http2.NewConverter()
+	blocks := make([][]byte, 0, 3)
+	var first []byte
+	values := []string{"id=first", "id=second", "id=third"}
+	for _, value := range values {
+		block, err := converter.EncodeHeaders(map[string]string{"Set-Cookie": value, "X-Repeat": "same"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first == nil {
+			first = bytes.Clone(block)
+		}
+		blocks = append(blocks, block)
+	}
+	if !bytes.Equal(first, blocks[0]) {
+		t.Fatal("later EncodeHeaders call overwrote the first block")
+	}
+	peer := hpack.NewDecoder(4096, nil)
+	for i, block := range blocks {
+		fields, err := peer.DecodeFull(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cookie, repeated bool
+		for _, f := range fields {
+			switch f.Name {
+			case "set-cookie":
+				cookie = f.Value == values[i] && f.Sensitive
+			case "x-repeat":
+				repeated = f.Value == "same" && !f.Sensitive
+			}
+		}
+		if !cookie || !repeated {
+			t.Fatalf("block %d lost its values or indexing flags", i)
+		}
+	}
 }

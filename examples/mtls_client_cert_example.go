@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Example: Using client certificates for mutual TLS (mTLS) authentication
 package main
 

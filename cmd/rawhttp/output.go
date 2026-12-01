@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,13 +30,13 @@ func newTracer(cfg *Config) *tracer {
 
 // star writes a plain "* ..." diagnostic line (message in the label color).
 func (t *tracer) star(format string, args ...any) {
-	fmt.Fprintf(t.w, "%s %s\n", t.p.Punct("*"), t.p.Label(fmt.Sprintf(format, args...)))
+	fmt.Fprintf(t.w, "%s %s\n", t.p.Punct("*"), t.p.Label(render.SanitizeLine(fmt.Sprintf(format, args...))))
 }
 
 // starKV writes a "* <label> <value>" diagnostic line: the label is colored and
 // the value is rendered with the given role function so it stands out.
 func (t *tracer) starKV(label, value string, role func(string) string) {
-	fmt.Fprintf(t.w, "%s %s %s\n", t.p.Punct("*"), t.p.Label(label), role(value))
+	fmt.Fprintf(t.w, "%s %s %s\n", t.p.Punct("*"), t.p.Label(label), role(render.SanitizeLine(value)))
 }
 
 // requestLines prints the request head (already in the right per-protocol view —
@@ -91,18 +92,18 @@ func (t *tracer) connInfo(resp *rawhttp.Response) {
 	p := t.p
 	if resp.ProxyUsed {
 		fmt.Fprintf(t.w, "%s %s %s %s\n", p.Punct("*"), p.Label("Via"),
-			p.Value(resp.ProxyType), p.URL(resp.ProxyAddr))
+			p.Value(render.SanitizeLine(resp.ProxyType)), p.URL(render.SanitizeLine(resp.ProxyAddr)))
 	}
 	if resp.ConnectedIP != "" {
 		fmt.Fprintf(t.w, "%s %s %s %s %s\n", p.Punct("*"), p.Label("Connected to"),
-			p.URL(resp.ConnectedIP), p.Label("port"), p.Number(strconv.Itoa(resp.ConnectedPort)))
+			p.URL(render.SanitizeLine(resp.ConnectedIP)), p.Label("port"), p.Number(strconv.Itoa(resp.ConnectedPort)))
 	}
 	if resp.ConnectionReused {
 		t.star("Re-using existing connection")
 	}
 	if resp.TLSVersion != "" {
 		fmt.Fprintf(t.w, "%s %s %s %s %s\n", p.Punct("*"), p.Label("SSL connection using"),
-			p.Value(resp.TLSVersion), p.Punct("/"), p.HeaderName(resp.TLSCipherSuite))
+			p.Value(render.SanitizeLine(resp.TLSVersion)), p.Punct("/"), p.HeaderName(render.SanitizeLine(resp.TLSCipherSuite)))
 	}
 	if resp.TLSServerName != "" {
 		t.starKV("TLS SNI:", resp.TLSServerName, p.URL)
@@ -145,68 +146,85 @@ func (t *tracer) redirect(url string) {
 // colorized / beautified for an interactive terminal; output to a file or pipe
 // stays raw (see resolveColor / resolveBeautify). Disk-spilled buffers are
 // streamed, never fully loaded for the raw path.
-func writeOutput(cfg *Config, resp *rawhttp.Response, finalURL string) error {
-	out, toFile, closeFn, err := outputWriter(cfg, finalURL)
+func writeOutput(cfg *Config, resp *rawhttp.Response) error {
+	return writeResponseOutput(cfg, resp, false)
+}
+
+func writeResponseOutput(cfg *Config, resp *rawhttp.Response, captured bool) (result error) {
+	out, toFile, closeFn, err := outputWriter(cfg)
 	if err != nil {
 		return err
 	}
-	defer closeFn()
+	defer func() { result = errors.Join(result, closeFn()) }()
 
 	bw := bufio.NewWriter(out)
-	defer bw.Flush()
+	defer func() { result = errors.Join(result, bw.Flush()) }()
 
 	color := resolveColor(cfg, toFile)
 	beautifyOn := resolveBeautify(cfg, toFile)
 
 	if cfg.Include || cfg.Head {
-		writeHeadBlock(bw, resp, color)
+		if err := writeHeadBlock(bw, resp, color, !toFile && stdoutIsTTY()); err != nil {
+			return err
+		}
 	}
 
 	// HEAD requests have no body to print.
 	if cfg.Head {
 		return nil
 	}
+	if captured {
+		received := *cfg
+		received.NoCompressed = true
+		cfg = &received
+		if toFile || !stdoutIsTTY() || cfg.PrintBinary {
+			return streamRaw(cfg, resp, bw)
+		}
+	}
 	return renderBody(cfg, resp, bw, toFile, color, beautifyOn)
 }
 
 // writeHeadBlock writes the response head (status line + headers). When colored,
-// lines use LF and ANSI; otherwise the raw CRLF form is preserved.
-func writeHeadBlock(w io.Writer, resp *rawhttp.Response, color bool) {
+// lines use LF and ANSI. Plain interactive output preserves line endings.
+func writeHeadBlock(w io.Writer, resp *rawhttp.Response, color, terminal bool) error {
+	if !color && !terminal {
+		return visitHeadLines(resp, func(line string) error { _, err := io.WriteString(w, line); return err })
+	}
 	p := render.Painter{On: color}
-	for i, ln := range extractHeadLines(resp) {
+	first := true
+	return visitHeadLines(resp, func(line string) error {
+		content := trimHeadEnding(line)
+		ending := line[len(content):]
 		if color {
-			if i == 0 {
-				ln = render.ColorizeStatusLine(ln, p)
-			} else {
-				ln = render.ColorizeHeaderLine(ln, p)
-			}
-			fmt.Fprintf(w, "%s\n", ln)
-		} else {
-			fmt.Fprintf(w, "%s\r\n", ln)
+			ending = "\n"
 		}
-	}
-	if color {
-		fmt.Fprint(w, "\n")
-	} else {
-		fmt.Fprint(w, "\r\n")
-	}
+		line = content
+		if first {
+			line = render.ColorizeStatusLine(line, p)
+			first = false
+		} else if line != "" {
+			line = render.ColorizeHeaderLine(line, p)
+		}
+		_, err := io.WriteString(w, line+ending)
+		return err
+	})
 }
 
 // outputWriter resolves the destination for the response body and reports
 // whether it is a real file (-o/-O) rather than stdout.
-func outputWriter(cfg *Config, finalURL string) (io.Writer, bool, func(), error) {
+func outputWriter(cfg *Config) (io.Writer, bool, func() error, error) {
 	name := cfg.OutputFile
 	if cfg.RemoteName {
-		name = remoteName(finalURL)
+		name = remoteName(cfg.URL)
 	}
 	if name == "" || name == "-" {
-		return os.Stdout, false, func() {}, nil
+		return os.Stdout, false, func() error { return nil }, nil
 	}
 	f, err := os.Create(name)
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("could not open output file %q: %w", name, err)
 	}
-	return f, true, func() { f.Close() }, nil
+	return f, true, f.Close, nil
 }
 
 // remoteName derives the -O filename from the URL path basename.
@@ -227,26 +245,57 @@ func remoteName(rawURL string) string {
 // line so large/disk-spilled bodies are not loaded.
 func extractHeadLines(resp *rawhttp.Response) []string {
 	var lines []string
+	_ = visitHeadLines(resp, func(line string) error {
+		if line = trimHeadEnding(line); line != "" {
+			lines = append(lines, line)
+		}
+		return nil
+	})
+	return lines
+}
+
+func trimHeadEnding(line string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+}
+
+// visitHeadLines preserves the final response head, including its terminating
+// blank line. Informational responses precede it in the captured bytes.
+func visitHeadLines(resp *rawhttp.Response, visit func(string) error) error {
 	if resp.Raw == nil {
 		if resp.StatusLine != "" {
-			lines = append(lines, resp.StatusLine)
+			if err := visit(resp.StatusLine + "\r\n"); err != nil {
+				return err
+			}
 		}
-		return lines
+		return visit("\r\n")
 	}
 	r, err := resp.Raw.Reader()
 	if err != nil {
-		return lines
+		return err
 	}
 	defer r.Close()
-
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		ln := strings.TrimRight(sc.Text(), "\r")
-		if ln == "" {
-			break
+	reader := bufio.NewReader(r)
+	remaining := len(resp.Informational)
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			blank := line == "\n" || line == "\r\n"
+			if remaining == 0 {
+				if writeErr := visit(line); writeErr != nil {
+					return writeErr
+				}
+				if blank {
+					return nil
+				}
+			} else if blank {
+				remaining--
+			}
 		}
-		lines = append(lines, ln)
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
 	}
-	return lines
 }

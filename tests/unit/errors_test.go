@@ -1,7 +1,9 @@
 package unit
 
 import (
+	stderrors "errors"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -117,5 +119,17 @@ func TestGetErrorType(t *testing.T) {
 
 	if errType != "" {
 		t.Errorf("expected empty type for regular error, got %v", errType)
+	}
+}
+
+func TestJoinedNetworkErrorFlags(t *testing.T) {
+	first := &net.DNSError{Err: "unknown host"}
+	second := &net.DNSError{Err: "temporary timeout", IsTemporary: true, IsTimeout: true}
+	err := stderrors.Join(first, fmt.Errorf("lookup: %w", second))
+	if !errors.IsTemporaryError(err) || !errors.IsTimeoutError(err) {
+		t.Fatal("second network cause was missed")
+	}
+	if errors.IsTemporaryError(first) || errors.IsTimeoutError(first) {
+		t.Fatal("permanent error classified as transient")
 	}
 }

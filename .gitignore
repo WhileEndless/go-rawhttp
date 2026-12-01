@@ -21,3 +21,4 @@ cmd/rawhttp/rawhttp
 *.swp
 *.swo
 *~
+/test-results/

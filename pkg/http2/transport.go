@@ -4,21 +4,29 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
-	"os"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/WhileEndless/go-rawhttp/internal/clientcert"
+	"github.com/WhileEndless/go-rawhttp/internal/connid"
+	"github.com/WhileEndless/go-rawhttp/internal/originname"
+	"github.com/WhileEndless/go-rawhttp/internal/proxytunnel"
+	rawerrors "github.com/WhileEndless/go-rawhttp/pkg/errors"
 	"github.com/WhileEndless/go-rawhttp/pkg/transport"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
-	netproxy "golang.org/x/net/proxy"
 )
 
 const (
@@ -29,12 +37,17 @@ const (
 // Transport manages HTTP/2 connections
 type Transport struct {
 	connections map[string]*Connection
+	connecting  map[string]chan struct{}
 	mu          sync.RWMutex
 	options     *Options
 
 	// Lifecycle management
-	stopChan chan struct{}  // Channel to signal background goroutines to stop
-	wg       sync.WaitGroup // WaitGroup to track running goroutines
+	lifetime  context.Context
+	stop      context.CancelFunc
+	closeOnce sync.Once
+	closeErr  error
+	active    map[*Connection]struct{} // includes dedicated and draining connections
+	wg        sync.WaitGroup           // WaitGroup to track running goroutines
 }
 
 // NewTransport creates a new HTTP/2 transport
@@ -43,20 +56,16 @@ func NewTransport(opts *Options) *Transport {
 		opts = DefaultOptions()
 	}
 
-	// Validate options (DEF-9)
-	if err := ValidateOptions(opts); err != nil {
-		// Return transport with default options if validation fails
-		// Log the error but don't panic (graceful degradation)
-		opts = DefaultOptions()
-	}
-
+	lifetime, stop := context.WithCancel(context.Background())
 	t := &Transport{
 		connections: make(map[string]*Connection),
+		connecting:  make(map[string]chan struct{}),
 		options:     opts,
-		stopChan:    make(chan struct{}),
+		lifetime:    lifetime, stop: stop, active: make(map[*Connection]struct{}),
 	}
 
 	// Start connection health checker
+	t.wg.Add(1)
 	go t.healthChecker()
 
 	return t
@@ -64,7 +73,6 @@ func NewTransport(opts *Options) *Transport {
 
 // healthChecker periodically checks connection health
 func (t *Transport) healthChecker() {
-	t.wg.Add(1)
 	defer t.wg.Done()
 
 	ticker := time.NewTicker(30 * time.Second)
@@ -74,7 +82,7 @@ func (t *Transport) healthChecker() {
 		select {
 		case <-ticker.C:
 			t.checkConnectionHealth()
-		case <-t.stopChan:
+		case <-t.lifetime.Done():
 			// Cleanup and exit
 			return
 		}
@@ -83,341 +91,306 @@ func (t *Transport) healthChecker() {
 
 // checkConnectionHealth sends PING frames and removes unhealthy connections
 func (t *Transport) checkConnectionHealth() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	now := time.Now()
-	for addr, conn := range t.connections {
-		// Check if connection is idle
-		conn.mu.RLock()
-		idleTime := now.Sub(conn.LastActivity)
-		closed := conn.Closed
-		conn.mu.RUnlock()
-
-		if closed {
-			// Remove closed connections
-			delete(t.connections, addr)
+	t.mu.RLock()
+	conns := make([]*Connection, 0, len(t.connections))
+	for _, conn := range t.connections {
+		conns = append(conns, conn)
+	}
+	t.mu.RUnlock()
+	for _, conn := range conns {
+		// A busy writer already provides activity. Health probes must not
+		// queue behind it or hold the pool lock across a network write.
+		if !conn.writeMu.TryLock() {
 			continue
 		}
-
-		// Send PING for keep-alive if idle for more than 15 seconds
-		if idleTime > 15*time.Second {
-			pingData := [8]byte{0, 0, 0, 0, 0, 0, 0, byte(now.Unix())}
-
-			// Lock before writing to prevent concurrent write panic
-			conn.mu.Lock()
-			err := conn.Framer.WritePing(false, pingData)
-			if err == nil {
-				// Update last activity on success
-				conn.LastActivity = now
-			}
-			conn.mu.Unlock()
-
-			if err != nil {
-				// Connection is broken, close and remove it
-				conn.Close()
-				delete(t.connections, addr)
-			}
+		conn.mu.Lock()
+		active := len(conn.Streams) > 0 || conn.openingStreams > 0
+		expired := !conn.Closed && !active && !conn.lastPoolUse.IsZero() && time.Since(conn.lastPoolUse) > 5*time.Minute
+		if expired {
+			conn.Ready = false
 		}
-
-		// Remove connections idle for too long (5 minutes)
-		if idleTime > 5*time.Minute {
-			conn.Close()
-			delete(t.connections, addr)
+		probe := !conn.disableHealthPing && !conn.Closed && !active && time.Since(conn.LastActivity) > 15*time.Second
+		conn.mu.Unlock()
+		if expired {
+			conn.fail(errConnClosed)
+			conn.writeMu.Unlock()
+			t.removeConnection(conn)
+			continue
+		}
+		if !probe {
+			conn.writeMu.Unlock()
+			continue
+		}
+		timeout := t.options.WriteTimeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		conn.Conn.SetWriteDeadline(time.Now().Add(timeout))
+		err := conn.Framer.WritePing(false, [8]byte{})
+		conn.Conn.SetWriteDeadline(time.Time{})
+		conn.writeMu.Unlock()
+		if err != nil {
+			t.removeConnection(conn)
+			conn.fail(err)
 		}
 	}
+}
+
+// Certificates on disk and caller-owned TLS policies can change between requests.
+func (opts *Options) canReuseConnection() bool {
+	return opts.ReuseConnection && opts.TLSConfig == nil && opts.ClientCertFile == "" && opts.ClientKeyFile == "" && (opts.Proxy == nil || opts.Proxy.TLSConfig == nil)
 }
 
 // Connect establishes an HTTP/2 connection with the given options.
 // The opts parameter takes precedence over the transport's default options.
 func (t *Transport) Connect(ctx context.Context, host string, port int, scheme string, opts *Options) (*Connection, error) {
+	conn, _, err := t.connect(ctx, host, port, scheme, opts)
+	return conn, err
+}
+
+// connect records whether this particular caller acquired a pooled connection.
+func (t *Transport) connect(ctx context.Context, host string, port int, scheme string, opts *Options) (*Connection, bool, error) {
+	if t.lifetime.Err() != nil {
+		return nil, false, net.ErrClosed
+	}
+	ctx, cancelDial := context.WithCancelCause(ctx)
+	stopDial := context.AfterFunc(t.lifetime, func() { cancelDial(net.ErrClosed) })
+	defer func() { stopDial(); cancelDial(nil) }()
+
 	// Use provided options or fall back to transport defaults
 	if opts == nil {
 		opts = t.options
 	}
 
+	if err := ValidateOptions(opts); err != nil {
+		return nil, false, err
+	}
+	target := transport.Config{Scheme: scheme, Host: host, Port: port, SNI: opts.SNI, DisableSNI: opts.DisableSNI}
+	if err := target.ValidateTarget(); err != nil {
+		return nil, false, err
+	}
+	originHost, err := originname.ASCII(host)
+	if err != nil {
+		return nil, false, err
+	}
+	reuse := opts.canReuseConnection()
 	// Create pool key that includes proxy information if present
 	// This ensures different proxies use different pooled connections
 	var poolKey string
+	var endpoint proxytunnel.Endpoint
 	if opts.Proxy != nil {
-		proxyPort := opts.Proxy.Port
-		if proxyPort == 0 {
-			// Apply default port
-			switch opts.Proxy.Type {
-			case "http":
-				proxyPort = 8080
-			case "https":
-				proxyPort = 443
-			case "socks4", "socks5":
-				proxyPort = 1080
-			}
+		proxy := opts.Proxy
+		var err error
+		endpoint, err = proxytunnel.NormalizeEndpoint(proxy.Type, proxy.Host, proxy.Port)
+		if err != nil {
+			return nil, false, err
 		}
-		// Format: "proxy_type:proxy_host:proxy_port->target_host:target_port"
-		poolKey = fmt.Sprintf("%s:%s:%d->%s:%d", opts.Proxy.Type, opts.Proxy.Host, proxyPort, host, port)
+		poolKey = fmt.Sprintf("%s:%s->%s:%d", proxy.Type, endpoint.Address, host, port)
 	} else {
 		// Direct connection: just use target address
 		poolKey = fmt.Sprintf("%s:%d", host, port)
 	}
 
-	// Check for existing connection if reuse is enabled
-	// Use write lock to prevent race conditions when multiple goroutines
-	// try to create a connection simultaneously
-	var needUnlock bool
-	if opts.ReuseConnection {
-		t.mu.Lock()
-		needUnlock = true
-		if conn, exists := t.connections[poolKey]; exists && !conn.isClosed() {
-			// Wait for connection to be ready if it's still initializing
-			if !conn.isReady() {
+	if reuse {
+		identity, _ := json.Marshal([]any{scheme, opts.HTTP2PriorKnowledge, opts.DisableHealthPing, effectiveControlWriteTimeout(opts.ControlWriteTimeout), opts.EnableMultiplexing, opts.ConnectIP, opts.SNI, opts.DisableSNI, opts.InsecureTLS, opts.MinTLSVersion, opts.MaxTLSVersion, opts.CipherSuites, opts.TLSRenegotiation, opts.CustomCACerts, opts.ClientCertPEM, opts.ClientKeyPEM, fmt.Sprintf("%#v", opts.Proxy), opts.MaxConcurrentStreams, opts.HeaderTableSize, opts.MaxHeaderListSize, opts.MaxFrameSize, opts.InitialWindowSize, opts.EnableServerPush})
+		poolKey += fmt.Sprintf("|%x", sha256.Sum256(identity))
+	}
+	if opts.ConnTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, opts.ConnTimeout)
+		defer cancel()
+	}
+	if reuse {
+		for {
+			if err := contextFailure(ctx); err != nil {
+				return nil, false, err
+			}
+			t.mu.Lock()
+			if conn := t.connections[poolKey]; conn != nil && conn.tryReuse() {
 				t.mu.Unlock()
-				// Wait a bit for connection to become ready
-				for i := 0; i < 100 && !conn.isReady() && !conn.isClosed(); i++ {
-					time.Sleep(10 * time.Millisecond)
-				}
-				if conn.isReady() {
-					conn.markReused() // Mark as reused from pool (PoolKey set at creation)
-					return conn, nil
-				}
-				// Connection failed or timed out, create a new one
-				t.mu.Lock()
-				needUnlock = true
-				delete(t.connections, poolKey)
-			} else {
+				return conn, true, nil
+			}
+			pending := t.connecting[poolKey]
+			if pending == nil {
+				pending = make(chan struct{})
+				t.connecting[poolKey] = pending
 				t.mu.Unlock()
-				conn.markReused() // Mark as reused from pool (PoolKey set at creation)
-				return conn, nil
+				defer func() {
+					t.mu.Lock()
+					delete(t.connecting, poolKey)
+					close(pending)
+					t.mu.Unlock()
+				}()
+				break
+			}
+			t.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, false, contextFailure(ctx)
+			case <-pending:
 			}
 		}
-		// Keep the lock held to prevent race - will be released after storing connection
 	}
 
 	// Establish new connection
 	var rawConn net.Conn
-	var err error
+	var chainVerified bool
 
+	dialHost := originHost
+	if opts.ConnectIP != "" {
+		dialHost = opts.ConnectIP
+	}
+	targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(port))
 	if scheme == "https" {
 		// TLS connection with ALPN (with optional proxy support)
-		targetAddr := fmt.Sprintf("%s:%d", host, port)
-		rawConn, err = t.connectTLS(ctx, targetAddr, host, opts)
+		rawConn, chainVerified, err = t.connectTLS(ctx, targetAddr, originHost, port, endpoint, opts)
 	} else {
 		// Plain TCP connection (H2C), proxy-aware
-		targetAddr := fmt.Sprintf("%s:%d", host, port)
-		rawConn, err = t.connectH2C(ctx, targetAddr, host, opts)
+		rawConn, err = t.connectH2C(ctx, targetAddr, originHost, endpoint, opts)
 	}
 
 	if err != nil {
-		if needUnlock {
-			t.mu.Unlock() // Release lock on connection error
+		if canceled := contextFailure(ctx); canceled != nil && rawerrors.GetErrorType(err) != rawerrors.ErrorTypeProxy {
+			return nil, false, canceled
 		}
-		return nil, fmt.Errorf("failed to connect: %w", err)
+		return nil, false, fmt.Errorf("failed to connect: %w", err)
 	}
 
+	// Stream 1 carries the HTTP/1.1 request that initiated a legacy Upgrade.
+	firstStream := uint32(1)
+	if _, upgraded := rawConn.(*upgradedConn); upgraded {
+		firstStream = 3
+	}
 	// Create HTTP/2 connection
 	conn := &Connection{
-		Conn:          rawConn, // Store the underlying connection
-		Framer:        http2.NewFramer(rawConn, rawConn),
-		Streams:       make(map[uint32]*Stream),
-		NextStreamID:  1, // Client streams use odd IDs
-		MaxConcurrent: opts.MaxConcurrentStreams,
-		WindowSize:    int32(opts.InitialWindowSize),
-		Settings:      make(map[http2.SettingID]uint32),
-		PeerSettings:  make(map[http2.SettingID]uint32),
-		LastActivity:  time.Now(),
-		closedCh:      make(chan struct{}),
+		chainVerified:       chainVerified,
+		id:                  connid.Next(),
+		address:             net.JoinHostPort(host, strconv.Itoa(port)),
+		proxyAddress:        endpoint.Address,
+		Conn:                rawConn, // Store the underlying connection
+		Framer:              http2.NewFramer(rawConn, rawConn),
+		Streams:             make(map[uint32]*Stream),
+		upgradeStreamOpen:   firstStream == 3,
+		disableHealthPing:   opts.DisableHealthPing,
+		controlWriteTimeout: opts.ControlWriteTimeout,
+		NextStreamID:        firstStream, // Client streams use odd IDs
+		MaxConcurrent:       opts.MaxConcurrentStreams,
+		WindowSize:          int32(opts.InitialWindowSize),
+		Settings:            make(map[http2.SettingID]uint32),
+		PeerSettings:        map[http2.SettingID]uint32{http2.SettingInitialWindowSize: 65535},
+		windowChanged:       make(chan struct{}), PeerWindowSize: 65535,
+		LastActivity: time.Now(),
+		closedCh:     make(chan struct{}),
+	}
+	if opts.Proxy != nil {
+		conn.proxyType = opts.Proxy.Type
 	}
 
 	// Initialize HPACK encoder/decoder for this connection
 	// Each connection needs its own HPACK context
 	conn.EncoderBuf = &bytes.Buffer{}
 	conn.Encoder = hpack.NewEncoder(conn.EncoderBuf)
-	conn.Encoder.SetMaxDynamicTableSize(opts.HeaderTableSize)
+	// Peer SETTINGS control the request encoder. Our setting limits response decoding.
 	conn.Decoder = hpack.NewDecoder(opts.HeaderTableSize, nil)
-
-	// Important: Release lock before blocking I/O but don't store connection yet
-	if needUnlock {
-		t.mu.Unlock()
-		needUnlock = false // We'll re-acquire if needed
-	}
+	conn.Framer.ReadMetaHeaders = conn.Decoder
+	conn.Framer.MaxHeaderListSize = opts.MaxHeaderListSize
 
 	// Send initial settings (this can block waiting for ACK). This performs the only
 	// reads done outside the read loop; the loop takes over all reads afterwards.
-	if err := t.sendInitialSettings(conn, opts); err != nil {
-		// Defensive nil check before closing (rawConn should not be nil here, but being extra safe)
-		if rawConn != nil {
-			rawConn.Close()
+	if err := t.sendInitialSettings(ctx, conn, opts); err != nil {
+		conn.fail(err)
+		// Cancellation interrupts the read through a synthetic socket deadline.
+		if ctx.Err() == context.Canceled && rawerrors.IsTimeoutError(err) {
+			return nil, false, contextFailure(ctx)
 		}
-		return nil, fmt.Errorf("failed to send settings: %w", err)
+		return nil, false, fmt.Errorf("initial HTTP/2 settings exchange: %w", rawerrors.WithContextCause(ctx, err))
 	}
 
-	// Store pool key before marking as ready
 	conn.PoolKey = poolKey
-
-	// Start the single per-connection read loop. From here on, ALL reads from the
-	// Framer belong to the loop; request goroutines receive frames via stream inboxes.
-	// Add to the wait group BEFORE starting so Transport.Close never races Add/Wait.
+	conn.setReady()
+	t.mu.Lock()
+	if t.lifetime.Err() != nil {
+		t.mu.Unlock()
+		rawConn.Close()
+		return nil, false, net.ErrClosed
+	}
+	t.active[conn] = struct{}{}
+	if reuse {
+		t.connections[poolKey] = conn
+	}
 	t.wg.Add(1)
 	go t.runReadLoop(conn)
-
-	// Mark connection as ready
-	conn.setReady()
-
-	// Now store the fully initialized connection
-	if opts.ReuseConnection {
-		t.mu.Lock()
-		// Check if someone else created a connection while we were initializing
-		if existing, exists := t.connections[poolKey]; exists && existing.isReady() {
-			t.mu.Unlock()
-			// Use the existing connection and close ours
-			conn.Close()
-			existing.PoolKey = poolKey // Ensure pool key is set
-			return existing, nil
-		}
-		t.connections[poolKey] = conn
-		t.mu.Unlock()
-	}
-
-	return conn, nil
+	t.mu.Unlock()
+	return conn, false, nil
 }
 
 // connectTLS establishes a TLS connection with ALPN negotiation (supports proxy)
-func (t *Transport) connectTLS(ctx context.Context, addr, serverName string, opts *Options) (net.Conn, error) {
+func (t *Transport) connectTLS(ctx context.Context, addr, serverName string, port int, endpoint proxytunnel.Endpoint, opts *Options) (net.Conn, bool, error) {
 	var conn net.Conn
-	var err error
+	tlsConfig, err := clientcert.Prepare(opts.TLSConfig, clientcert.Options{
+		Bundles: opts.CustomCACerts,
+		CertPEM: opts.ClientCertPEM, KeyPEM: opts.ClientKeyPEM,
+		CertFile: opts.ClientCertFile, KeyFile: opts.ClientKeyFile,
+		MinVersion: opts.MinTLSVersion, MaxVersion: opts.MaxTLSVersion,
+		CipherSuites: opts.CipherSuites, Renegotiation: opts.TLSRenegotiation,
+	})
+	if err != nil {
+		return nil, false, rawerrors.NewTLSError(serverName, port, err)
+	}
 
 	// Check if we need to use a proxy
 	if opts.Proxy != nil {
 		// Connect via proxy using CONNECT tunnel
-		conn, err = t.connectViaProxy(ctx, addr, serverName, opts)
+		conn, err = t.connectViaProxy(ctx, addr, endpoint, opts)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	} else {
 		// Direct connection
-		dialer := &net.Dialer{
-			Timeout: 30 * time.Second,
+		timeout := opts.ConnTimeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
 		}
+		dialer := &net.Dialer{Timeout: timeout}
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
-	// Create TLS config with ALPN
-	var tlsConfig *tls.Config
-
-	// Use custom TLS config if provided
-	if opts.TLSConfig != nil {
-		// Clone to avoid modifying the original
-		tlsConfig = opts.TLSConfig.Clone()
-
-		// Handle NextProtos with respect for user's explicit configuration
-		if len(tlsConfig.NextProtos) == 0 {
-			// User didn't specify NextProtos, use defaults for HTTP/2
-			tlsConfig.NextProtos = []string{"h2", "http/1.1"}
-		} else {
-			// User explicitly set NextProtos - check if h2 is present
-			hasH2 := false
-			for _, proto := range tlsConfig.NextProtos {
-				if proto == "h2" {
-					hasH2 = true
-					break
-				}
-			}
-
-			// IMPORTANT: Only add h2 if user seems to want HTTP/2 support
-			// If user explicitly set NextProtos without h2, they likely want to avoid HTTP/2
-			// However, since they're using HTTP/2 transport, we need h2 for ALPN to succeed
-			//
-			// Best practice: Users should set opts.Protocol = "http/1.1" instead of
-			// trying to control protocol via NextProtos when using go-rawhttp
-			if !hasH2 {
-				// Prepend h2 to the list for backward compatibility
-				// NOTE: This maintains existing behavior but logs a warning would be better
-				tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
-			}
-		}
-
-		// Apply InsecureTLS flag (overrides TLSConfig setting)
-		if opts.InsecureTLS {
-			tlsConfig.InsecureSkipVerify = true
-		}
-
-		// Configure SNI (DEF-4: using shared helper function)
-		transport.ConfigureSNI(tlsConfig, opts.SNI, opts.DisableSNI, serverName)
-	} else {
-		// Use default TLS config
-		tlsConfig = &tls.Config{
-			NextProtos:         []string{"h2", "http/1.1"},
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: opts.InsecureTLS,
-		}
-		// Configure SNI (DEF-4: using shared helper function)
-		transport.ConfigureSNI(tlsConfig, opts.SNI, opts.DisableSNI, serverName)
+	if tlsConfig.NextProtos == nil {
+		tlsConfig.NextProtos = []string{"h2", "http/1.1"}
+	}
+	if opts.InsecureTLS {
+		tlsConfig.InsecureSkipVerify = true
 	}
 
-	// Load client certificate for mutual TLS (mTLS) if provided
-	clientCert, err := t.loadClientCertificate(opts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load client certificate: %w", err)
-	}
-	if clientCert != nil {
-		tlsConfig.Certificates = append(tlsConfig.Certificates, *clientCert)
-	}
+	verifyChain := !tlsConfig.InsecureSkipVerify
+	transport.ConfigureSNI(tlsConfig, opts.SNI, opts.DisableSNI, serverName)
 
-	// Apply SSL/TLS version control (v1.2.0+)
-	// Priority: TLSConfig values > MinTLSVersion/MaxTLSVersion > defaults
-	if opts.MinTLSVersion > 0 && tlsConfig.MinVersion == 0 {
-		tlsConfig.MinVersion = opts.MinTLSVersion
-	}
-	if opts.MaxTLSVersion > 0 && tlsConfig.MaxVersion == 0 {
-		tlsConfig.MaxVersion = opts.MaxTLSVersion
-	}
-
-	// Apply cipher suites if specified (v1.2.0+)
-	if len(opts.CipherSuites) > 0 && len(tlsConfig.CipherSuites) == 0 {
-		tlsConfig.CipherSuites = opts.CipherSuites
-	}
-
-	// Apply renegotiation support (v1.2.0+)
-	if opts.TLSRenegotiation != 0 {
-		tlsConfig.Renegotiation = opts.TLSRenegotiation
-	}
-
-	// Already have 'conn' from above (either proxy or direct connection)
-	// No need to dial again
-
-	// Perform TLS handshake
 	tlsConn := tls.Client(conn, tlsConfig)
 
-	// Set handshake timeout
-	deadline := time.Now().Add(10 * time.Second)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	tlsConn.SetDeadline(deadline)
-
-	if err := tlsConn.Handshake(); err != nil {
+	release := handshakeDeadline(ctx, conn, opts.ConnTimeout)
+	defer release()
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("TLS handshake failed: %w", err)
+		return nil, false, rawerrors.NewTLSError(serverName, port, err)
 	}
-
-	// Clear deadline
-	tlsConn.SetDeadline(time.Time{})
 
 	// Verify ALPN negotiation
 	state := tlsConn.ConnectionState()
-	if state.NegotiatedProtocol != "h2" {
-		tlsConn.Close() // Close TLS connection (which also closes underlying TCP connection)
-		return nil, fmt.Errorf("server does not support HTTP/2 (negotiated: %s)", state.NegotiatedProtocol)
+	if err := transport.CheckOriginALPN(serverName, port, state.NegotiatedProtocol, true); err != nil {
+		tlsConn.Close()
+		return nil, false, err
 	}
 
 	// Send HTTP/2 preface
 	if _, err := tlsConn.Write([]byte(ClientPreface)); err != nil {
 		tlsConn.Close()
-		return nil, fmt.Errorf("failed to send HTTP/2 preface: %w", err)
+		return nil, false, fmt.Errorf("failed to send HTTP/2 preface: %w", err)
 	}
 
-	return tlsConn, nil
+	return tlsConn, verifyChain || len(state.VerifiedChains) > 0, nil
 }
 
 // connectH2C establishes a cleartext HTTP/2 connection. When a proxy is
@@ -425,115 +398,166 @@ func (t *Transport) connectTLS(ctx context.Context, addr, serverName string, opt
 // dialing the target directly, so an explicit HTTP/2 request over a proxy is
 // never silently downgraded to a direct HTTP/1.1 connection (the proxy is
 // honored, not bypassed).
-func (t *Transport) connectH2C(ctx context.Context, addr, serverName string, opts *Options) (net.Conn, error) {
+func (t *Transport) connectH2C(ctx context.Context, addr, serverName string, endpoint proxytunnel.Endpoint, opts *Options) (net.Conn, error) {
 	var conn net.Conn
 	var err error
 
 	if opts != nil && opts.Proxy != nil {
 		// Establish a tunnel to the cleartext target through the proxy, then
 		// speak H2C (preface / upgrade) over that tunnel.
-		conn, err = t.connectViaProxy(ctx, addr, serverName, opts)
+		conn, err = t.connectViaProxy(ctx, addr, endpoint, opts)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		dialer := &net.Dialer{
-			Timeout: 30 * time.Second,
+		timeout := opts.ConnTimeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
 		}
+		dialer := &net.Dialer{Timeout: timeout}
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// Option 1: Direct HTTP/2 (prior knowledge)
-	if t.options.EnableMultiplexing {
-		// Send HTTP/2 preface directly
-		if _, err := conn.Write([]byte(ClientPreface)); err != nil {
+	release := handshakeDeadline(ctx, conn, opts.ConnTimeout)
+	defer release()
+	if !opts.HTTP2PriorKnowledge && !opts.EnableMultiplexing {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
 			conn.Close()
-			return nil, fmt.Errorf("failed to send H2C preface: %w", err)
+			return nil, err
 		}
-		return conn, nil
+		if serverName != "" {
+			host = serverName
+		}
+		host = net.JoinHostPort(host, port)
+		settings := NewRawFrameBuilder().BuildSettingsFrame(initialSettings(opts), false)
+		req := fmt.Sprintf("OPTIONS / HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: %s\r\n\r\n", host, base64.RawURLEncoding.EncodeToString(settings[9:]))
+		if _, err := io.WriteString(conn, req); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		limit := &io.LimitedReader{R: conn, N: 64 << 10}
+		reader := bufio.NewReader(limit)
+		if err := readH2CUpgrade(reader, opts.MaxInformationalResponses); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		limit.N = math.MaxInt64
+		conn = &upgradedConn{Conn: conn, reader: reader}
 	}
-
-	// Option 2: HTTP/1.1 Upgrade
-	upgradeReq := t.buildH2CUpgradeRequest(addr)
-	if _, err := conn.Write(upgradeReq); err != nil {
+	if _, err := io.WriteString(conn, ClientPreface); err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("failed to send H2C upgrade request: %w", err)
+		return nil, err
 	}
-
-	// Read upgrade response
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to read H2C upgrade response: %w", err)
-	}
-
-	// Check for successful upgrade
-	response := string(buf[:n])
-	if !containsUpgradeSuccess(response) {
-		conn.Close()
-		return nil, fmt.Errorf("H2C upgrade failed: %s", response)
-	}
-
-	// Send HTTP/2 preface after successful upgrade
-	if _, err := conn.Write([]byte(ClientPreface)); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to send H2C preface after upgrade: %w", err)
-	}
-
 	return conn, nil
 }
 
-// buildH2CUpgradeRequest builds an HTTP/1.1 upgrade request for H2C
-func (t *Transport) buildH2CUpgradeRequest(host string) []byte {
-	// Encode settings for HTTP2-Settings header
-	settings := t.encodeHTTP2Settings()
-
-	req := fmt.Sprintf(
-		"GET / HTTP/1.1\r\n"+
-			"Host: %s\r\n"+
-			"Connection: Upgrade, HTTP2-Settings\r\n"+
-			"Upgrade: h2c\r\n"+
-			"HTTP2-Settings: %s\r\n"+
-			"\r\n",
-		host, settings)
-
-	return []byte(req)
+func readH2CUpgrade(reader *bufio.Reader, maxHints uint32) error {
+	if maxHints == 0 {
+		maxHints = 32
+	}
+	probe := &http.Request{Method: http.MethodOptions}
+	for {
+		resp, err := http.ReadResponse(reader, probe)
+		if err != nil {
+			return fmt.Errorf("reading h2c upgrade: %w", err)
+		}
+		switch {
+		case resp.StatusCode == http.StatusSwitchingProtocols:
+			if !headerHasToken(resp.Header, "Connection", "upgrade") || !headerHasToken(resp.Header, "Upgrade", "h2c") {
+				return rawerrors.NewProtocolError("invalid h2c switching response", nil)
+			}
+			return nil
+		case resp.StatusCode >= 100 && resp.StatusCode < 200:
+			if maxHints == 0 {
+				return rawerrors.NewProtocolError("too many h2c upgrade informational responses", nil)
+			}
+			maxHints--
+		default:
+			return fmt.Errorf("%w: HTTP %d", ErrUpgradeDeclined, resp.StatusCode)
+		}
+	}
 }
 
-// encodeHTTP2Settings encodes settings for H2C upgrade
-func (t *Transport) encodeHTTP2Settings() string {
-	builder := NewRawFrameBuilder()
+// ErrUpgradeDeclined means only the OPTIONS negotiation request was sent.
+var ErrUpgradeDeclined = errors.New("h2c upgrade declined")
 
-	settings := map[http2.SettingID]uint32{
-		http2.SettingHeaderTableSize:      t.options.HeaderTableSize,
-		http2.SettingEnablePush:           boolToUint32(t.options.EnableServerPush),
-		http2.SettingMaxConcurrentStreams: t.options.MaxConcurrentStreams,
-		http2.SettingInitialWindowSize:    t.options.InitialWindowSize,
-		http2.SettingMaxFrameSize:         t.options.MaxFrameSize,
-		http2.SettingMaxHeaderListSize:    t.options.MaxHeaderListSize,
+type upgradedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *upgradedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+
+func headerHasToken(h http.Header, name, want string) bool {
+	for _, v := range h.Values(name) {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), want) {
+				return true
+			}
+		}
 	}
+	return false
+}
 
-	frame := builder.BuildSettingsFrame(settings, false)
-	// Skip frame header (9 bytes) and encode only payload
-	payload := frame[9:]
+// Keep both the standard cancellation sentinel and the caller-supplied cause.
+func contextFailure(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if errors.Is(cause, err) {
+		return cause
+	}
+	return errors.Join(err, cause)
+}
 
-	return base64.RawURLEncoding.EncodeToString(payload)
+// Bound handshake reads and writes, including cancellation without a deadline.
+func handshakeDeadline(ctx context.Context, conn net.Conn, timeout time.Duration) func() {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	conn.SetDeadline(deadline)
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()); close(done) })
+	return func() {
+		if !stop() {
+			<-done
+		}
+		conn.SetDeadline(time.Time{})
+	}
+}
+
+func initialSettings(opts *Options) map[http2.SettingID]uint32 {
+	settings := map[http2.SettingID]uint32{
+		http2.SettingEnablePush:        boolToUint32(opts.EnableServerPush),
+		http2.SettingInitialWindowSize: opts.InitialWindowSize,
+		http2.SettingMaxFrameSize:      max(opts.MaxFrameSize, 16384),
+		http2.SettingMaxHeaderListSize: opts.MaxHeaderListSize,
+	}
+	if opts.MaxConcurrentStreams != 0 {
+		settings[http2.SettingMaxConcurrentStreams] = opts.MaxConcurrentStreams
+	}
+	if opts.HeaderTableSize != 4096 {
+		settings[http2.SettingHeaderTableSize] = opts.HeaderTableSize
+	}
+	return settings
 }
 
 // sendInitialSettings sends initial SETTINGS frame (aligned with Go's approach)
-func (t *Transport) sendInitialSettings(conn *Connection, opts *Options) error {
-	// Send only the settings that Go's HTTP/2 sends (minimal set)
-	settings := map[http2.SettingID]uint32{
-		http2.SettingEnablePush:        boolToUint32(opts.EnableServerPush), // Always 0
-		http2.SettingInitialWindowSize: opts.InitialWindowSize,              // 4MB
-		http2.SettingMaxFrameSize:      opts.MaxFrameSize,                   // 16KB
-		http2.SettingMaxHeaderListSize: opts.MaxHeaderListSize,              // 10MB
-	}
-
+func (t *Transport) sendInitialSettings(ctx context.Context, conn *Connection, opts *Options) error {
+	release := handshakeDeadline(ctx, conn.Conn, opts.ConnTimeout)
+	defer release()
+	settings := initialSettings(opts)
+	conn.Framer.SetMaxReadFrameSize(settings[http2.SettingMaxFrameSize])
 	// Store our settings
 	for id, value := range settings {
 		conn.Settings[id] = value
@@ -544,9 +568,25 @@ func (t *Transport) sendInitialSettings(conn *Connection, opts *Options) error {
 		return fmt.Errorf("failed to write settings: %w", err)
 	}
 
-	// Wait for SETTINGS ACK from server (required by HTTP/2 spec)
-	if err := t.waitForSettingsAck(conn); err != nil {
-		return fmt.Errorf("failed to receive settings ACK: %w", err)
+	// The peer's initial SETTINGS establishes its limits. Its ACK and the
+	// Upgrade response on stream 1 can then be processed by the normal read loop.
+	frame, err := conn.Framer.ReadFrame()
+	var code http2.ConnectionError
+	if errors.Is(err, http2.ErrFrameTooLarge) || errors.As(err, &code) {
+		return classifyReadErr(err)
+	}
+	if err != nil {
+		return err
+	}
+	peer, ok := frame.(*http2.SettingsFrame)
+	if !ok || peer.IsAck() {
+		return rawerrors.NewProtocolError("missing initial peer SETTINGS", http2.ConnectionError(http2.ErrCodeProtocol))
+	}
+	if err := conn.applySettings(peer); err != nil {
+		return rawerrors.NewProtocolError("applying initial HTTP/2 settings", err)
+	}
+	if err := conn.Framer.WriteSettingsAck(); err != nil {
+		return err
 	}
 
 	// Send connection-level window update (like Go's HTTP/2 does)
@@ -558,114 +598,60 @@ func (t *Transport) sendInitialSettings(conn *Connection, opts *Options) error {
 		}
 	}
 
+	conn.receiveWindow = max(65535, opts.InitialWindowSize)
+	conn.upgradeWindow = opts.InitialWindowSize
+
 	return nil
-}
-
-// waitForSettingsAck waits for SETTINGS ACK from server
-func (t *Transport) waitForSettingsAck(conn *Connection) error {
-	// Set deadline on the connection to prevent indefinite blocking (DEF-7)
-	deadline := time.Now().Add(10 * time.Second)
-	if err := conn.Conn.SetReadDeadline(deadline); err != nil {
-		return fmt.Errorf("failed to set read deadline: %w", err)
-	}
-	defer conn.Conn.SetReadDeadline(time.Time{}) // Clear deadline
-
-	// Set a reasonable timeout for the handshake
-	timeout := time.NewTimer(10 * time.Second)
-	defer timeout.Stop()
-
-	// Read frames until we get SETTINGS ACK
-	for {
-		// Check for timeout
-		select {
-		case <-timeout.C:
-			return fmt.Errorf("timeout waiting for SETTINGS ACK")
-		default:
-		}
-
-		frame, err := conn.Framer.ReadFrame()
-		if err != nil {
-			return fmt.Errorf("failed to read frame while waiting for SETTINGS ACK: %w", err)
-		}
-
-		switch f := frame.(type) {
-		case *http2.SettingsFrame:
-			if f.IsAck() {
-				// Got SETTINGS ACK, we can proceed
-				return nil
-			} else {
-				// Server sent its own SETTINGS, we should ACK it
-				if err := conn.Framer.WriteSettingsAck(); err != nil {
-					return fmt.Errorf("failed to ACK server settings: %w", err)
-				}
-				// Continue waiting for our SETTINGS ACK
-			}
-
-		case *http2.WindowUpdateFrame:
-			// Server might send window updates, that's fine, ignore for now
-			continue
-
-		case *http2.PingFrame:
-			// Server might send PING, we should respond
-			if err := conn.Framer.WritePing(true, f.Data); err != nil {
-				return fmt.Errorf("failed to respond to PING: %w", err)
-			}
-
-		case *http2.GoAwayFrame:
-			return fmt.Errorf("server sent GOAWAY during handshake: last stream %d, error %v",
-				f.LastStreamID, f.ErrCode)
-
-		default:
-			// Unexpected frame during handshake
-			return fmt.Errorf("unexpected frame during SETTINGS handshake: %T", frame)
-		}
-	}
 }
 
 // Close gracefully shuts down the HTTP/2 Transport by stopping background goroutines
 // and closing all active connections. This method should be called when the
 // Transport is no longer needed to prevent goroutine leaks.
 func (t *Transport) Close() error {
-	// Signal health checker goroutine to stop
-	close(t.stopChan)
+	t.closeOnce.Do(func() {
+		t.mu.Lock()
+		t.stop()
+		conns := make([]*Connection, 0, len(t.active))
+		for conn := range t.active {
+			conns = append(conns, conn)
+		}
+		clear(t.connections)
+		t.mu.Unlock()
+		for _, conn := range conns {
+			if err := conn.Close(); err != nil {
+				t.closeErr = errors.Join(t.closeErr, err)
+			}
+		}
+		t.wg.Wait()
+	})
+	return t.closeErr
+}
 
-	// Close all active connections FIRST (without holding t.mu while we wait). Closing
-	// each socket unblocks its read loop's ReadFrame, letting the loop exit and call
-	// t.wg.Done(); the read loop also evicts itself from the pool via removeConnection
-	// (which needs t.mu), so t.mu must NOT be held during the wait below.
+// CloseConnection closes the exact pool key, or all pooled configurations of
+// a legacy direct or proxy route. New checkouts can proceed during shutdown.
+func (t *Transport) CloseConnection(addr string) error {
 	t.mu.Lock()
-	conns := make([]*Connection, 0, len(t.connections))
-	for addr, conn := range t.connections {
-		conns = append(conns, conn)
+	if conn := t.connections[addr]; conn != nil {
 		delete(t.connections, addr)
+		t.mu.Unlock()
+		return conn.Close()
+	}
+	var closing []*Connection
+	for key, conn := range t.connections {
+		if i := strings.LastIndexByte(key, '|'); i >= 0 && key[:i] == addr {
+			closing = append(closing, conn)
+			delete(t.connections, key)
+		}
 	}
 	t.mu.Unlock()
 
-	var lastErr error
-	for _, conn := range conns {
-		if err := conn.Close(); err != nil {
-			lastErr = err
+	var err error
+	for _, conn := range closing {
+		if closeErr := conn.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
 	}
-
-	// Now wait for the read loops and the health checker to finish.
-	t.wg.Wait()
-
-	return lastErr
-}
-
-// CloseConnection closes a specific connection
-func (t *Transport) CloseConnection(addr string) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if conn, exists := t.connections[addr]; exists {
-		err := conn.Close()
-		delete(t.connections, addr)
-		return err
-	}
-
-	return nil
+	return err
 }
 
 // GetPoolStats returns current HTTP/2 connection pool statistics (DEF-5).
@@ -682,18 +668,11 @@ func (t *Transport) GetPoolStats() *ConnectionPoolStats {
 	totalStreams := 0
 	for addr, conn := range t.connections {
 		conn.mu.RLock()
-		activeStreams := 0
-		for _, stream := range conn.Streams {
-			if !stream.Closed {
-				activeStreams++
-			}
-		}
-		totalStreams += len(conn.Streams)
-
+		totalStreams += conn.streamsCreated
 		stats.Connections[addr] = ConnectionStats{
-			Address:       addr,
-			StreamsActive: activeStreams,
-			StreamsTotal:  len(conn.Streams),
+			Address:       conn.address,
+			StreamsActive: len(conn.Streams),
+			StreamsTotal:  conn.streamsCreated,
 			LastActivity:  conn.LastActivity,
 			Ready:         conn.Ready,
 		}
@@ -705,47 +684,6 @@ func (t *Transport) GetPoolStats() *ConnectionPoolStats {
 }
 
 // Helper functions
-
-// loadClientCertificate loads client certificate for mTLS from HTTP/2 options.
-// Reuses the same logic as HTTP/1.1 transport.
-func (t *Transport) loadClientCertificate(opts *Options) (*tls.Certificate, error) {
-	// Check if we have client certificate data
-	hasPEM := len(opts.ClientCertPEM) > 0 && len(opts.ClientKeyPEM) > 0
-	hasFile := opts.ClientCertFile != "" && opts.ClientKeyFile != ""
-
-	if !hasPEM && !hasFile {
-		// No client certificate configured
-		return nil, nil
-	}
-
-	var certPEM, keyPEM []byte
-	var err error
-
-	if hasPEM {
-		// Use provided PEM data directly
-		certPEM = opts.ClientCertPEM
-		keyPEM = opts.ClientKeyPEM
-	} else if hasFile {
-		// Load from files
-		certPEM, err = os.ReadFile(opts.ClientCertFile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read client certificate file %s: %w", opts.ClientCertFile, err)
-		}
-
-		keyPEM, err = os.ReadFile(opts.ClientKeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read client key file %s: %w", opts.ClientKeyFile, err)
-		}
-	}
-
-	// Parse certificate and key
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse client certificate/key: %w", err)
-	}
-
-	return &cert, nil
-}
 
 func boolToUint32(b bool) uint32 {
 	if b {
@@ -765,248 +703,51 @@ func convertSettings(settings map[http2.SettingID]uint32) []http2.Setting {
 	return result
 }
 
-func containsUpgradeSuccess(response string) bool {
-	// Check for successful upgrade response
-	return len(response) > 12 && response[:12] == "HTTP/1.1 101"
-}
-
 // connectViaProxy establishes connection through HTTP/HTTPS/SOCKS proxy
-func (t *Transport) connectViaProxy(ctx context.Context, targetAddr, serverName string, opts *Options) (net.Conn, error) {
+func (t *Transport) connectViaProxy(ctx context.Context, targetAddr string, endpoint proxytunnel.Endpoint, opts *Options) (net.Conn, error) {
 	proxy := opts.Proxy
-	if proxy == nil {
-		return nil, fmt.Errorf("proxy configuration is nil")
-	}
-
-	// Apply default ports if not specified
-	proxyPort := proxy.Port
-	if proxyPort == 0 {
-		switch proxy.Type {
-		case "http":
-			proxyPort = 8080
-		case "https":
-			proxyPort = 443
-		case "socks4", "socks5":
-			proxyPort = 1080
-		default:
-			return nil, fmt.Errorf("unsupported proxy type: %s", proxy.Type)
-		}
-	}
-
-	proxyAddr := fmt.Sprintf("%s:%d", proxy.Host, proxyPort)
+	proxyAddr := endpoint.Address
 	timeout := proxy.ConnTimeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 
-	// Route to appropriate proxy handler
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var conn net.Conn
+	var err error
 	switch proxy.Type {
 	case "http", "https":
-		return t.connectViaHTTPProxy(ctx, proxy, proxyAddr, targetAddr, serverName, timeout, opts)
+		conn, err = t.connectViaHTTPProxy(ctx, proxy, endpoint, targetAddr, opts)
 	case "socks4":
-		return t.connectViaSOCKS4Proxy(ctx, proxy, proxyAddr, targetAddr, timeout)
+		conn, err = proxytunnel.DialSOCKS4(ctx, net.DefaultResolver, proxyAddr, targetAddr, proxy.Username)
 	case "socks5":
-		return t.connectViaSOCKS5Proxy(ctx, proxy, proxyAddr, targetAddr, timeout)
+		var resolver *net.Resolver
+		if !proxy.ResolveDNSViaProxy {
+			resolver = net.DefaultResolver
+		}
+		conn, err = proxytunnel.DialSOCKS5(ctx, proxyAddr, targetAddr, proxy.Username, proxy.Password, resolver)
 	default:
-		return nil, fmt.Errorf("unsupported proxy type: %s", proxy.Type)
+		return nil, rawerrors.NewValidationError(fmt.Sprintf("unsupported proxy type: %s", proxy.Type))
 	}
+	if err != nil {
+		if rawerrors.GetErrorType(err) == rawerrors.ErrorTypeValidation {
+			return nil, err
+		}
+		return nil, rawerrors.NewProxyError(proxy.Type, proxyAddr, "connect", rawerrors.WithContextCause(ctx, err))
+	}
+	return conn, nil
 }
 
-// connectViaHTTPProxy connects through HTTP/HTTPS CONNECT proxy
-func (t *Transport) connectViaHTTPProxy(ctx context.Context, proxy *ProxyConfig, proxyAddr, targetAddr, serverName string, timeout time.Duration, opts *Options) (net.Conn, error) {
-	// Connect to proxy server
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+func (t *Transport) connectViaHTTPProxy(ctx context.Context, proxy *ProxyConfig, endpoint proxytunnel.Endpoint, targetAddr string, opts *Options) (net.Conn, error) {
+	request, err := proxytunnel.BuildRequest(targetAddr, proxy.ProxyHeaders, proxy.Username, proxy.Password, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to connect to proxy: %w", err)
+		return nil, err
 	}
-
-	// If proxy type is HTTPS, upgrade connection to TLS
+	var proxyTLS *tls.Config
 	if proxy.Type == "https" {
-		tlsConfig := proxy.TLSConfig
-		if tlsConfig == nil {
-			tlsConfig = &tls.Config{
-				ServerName:         proxy.Host,
-				InsecureSkipVerify: opts.InsecureTLS,
-			}
-		} else {
-			tlsConfig = tlsConfig.Clone()
-			if opts.InsecureTLS {
-				tlsConfig.InsecureSkipVerify = true
-			}
-			if tlsConfig.ServerName == "" {
-				tlsConfig.ServerName = proxy.Host
-			}
-		}
-
-		tlsConn := tls.Client(conn, tlsConfig)
-		if err := tlsConn.Handshake(); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("TLS handshake to proxy failed: %w", err)
-		}
-		conn = tlsConn
+		proxyTLS = proxytunnel.TLSConfig(proxy.TLSConfig, endpoint.Host, opts.InsecureTLS)
 	}
-
-	// Build CONNECT request
-	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetAddr, serverName)
-
-	// Add custom headers if provided
-	for key, value := range proxy.ProxyHeaders {
-		connectReq += fmt.Sprintf("%s: %s\r\n", key, value)
-	}
-
-	// Add proxy authentication if credentials provided
-	if proxy.Username != "" {
-		auth := base64.StdEncoding.EncodeToString([]byte(proxy.Username + ":" + proxy.Password))
-		connectReq += fmt.Sprintf("Proxy-Authorization: Basic %s\r\n", auth)
-	}
-
-	connectReq += "\r\n"
-
-	// Send CONNECT request
-	if _, err := conn.Write([]byte(connectReq)); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to send CONNECT request: %w", err)
-	}
-
-	// Read CONNECT response
-	reader := bufio.NewReader(conn)
-	statusLine, err := reader.ReadString('\n')
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to read CONNECT response: %w", err)
-	}
-
-	// Check if CONNECT succeeded (HTTP/1.x 200)
-	if !strings.Contains(statusLine, " 200") {
-		conn.Close()
-		return nil, fmt.Errorf("proxy CONNECT failed: %s", strings.TrimSpace(statusLine))
-	}
-
-	// Read and discard remaining headers until empty line
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("failed to read CONNECT response headers: %w", err)
-		}
-		if line == "\r\n" || line == "\n" {
-			break
-		}
-	}
-
-	// CONNECT tunnel established successfully
-	return conn, nil
-}
-
-// connectViaSOCKS4Proxy connects through a SOCKS4 proxy
-func (t *Transport) connectViaSOCKS4Proxy(ctx context.Context, proxy *ProxyConfig, proxyAddr, targetAddr string, timeout time.Duration) (net.Conn, error) {
-	// Parse target address
-	host, portStr, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid target address: %w", err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid port: %w", err)
-	}
-
-	// SOCKS4 requires IPv4 address - resolve hostname
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return nil, fmt.Errorf("DNS resolution failed for %s: %w", host, err)
-	}
-
-	var targetIP net.IP
-	for _, ip := range ips {
-		if ip4 := ip.To4(); ip4 != nil {
-			targetIP = ip4
-			break
-		}
-	}
-	if targetIP == nil {
-		return nil, fmt.Errorf("no IPv4 address found for %s (SOCKS4 requires IPv4)", host)
-	}
-
-	// Connect to SOCKS4 proxy
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to SOCKS4 proxy: %w", err)
-	}
-
-	// Build SOCKS4 request
-	// Format: [VER(0x04)][CMD(0x01=CONNECT)][PORT(2 bytes)][IP(4 bytes)][USERID][NULL]
-	req := []byte{
-		0x04,              // VER: SOCKS version 4
-		0x01,              // CMD: CONNECT command
-		byte(port >> 8),   // PORT high byte
-		byte(port & 0xFF), // PORT low byte
-	}
-	req = append(req, targetIP...) // IP address (4 bytes)
-
-	// Add user ID if provided
-	if proxy.Username != "" {
-		req = append(req, []byte(proxy.Username)...)
-	}
-	req = append(req, 0x00) // NULL terminator
-
-	// Send SOCKS4 request
-	if _, err := conn.Write(req); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to send SOCKS4 request: %w", err)
-	}
-
-	// Read SOCKS4 response (8 bytes)
-	resp := make([]byte, 8)
-	if _, err := io.ReadFull(conn, resp); err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("failed to read SOCKS4 response: %w", err)
-	}
-
-	// Check response status
-	status := resp[1]
-	switch status {
-	case 0x5A:
-		// Request granted - success!
-		return conn, nil
-	case 0x5B:
-		conn.Close()
-		return nil, fmt.Errorf("SOCKS4 request rejected or failed")
-	case 0x5C:
-		conn.Close()
-		return nil, fmt.Errorf("SOCKS4 request failed: identd not running on client")
-	case 0x5D:
-		conn.Close()
-		return nil, fmt.Errorf("SOCKS4 request failed: identd could not confirm user ID")
-	default:
-		conn.Close()
-		return nil, fmt.Errorf("SOCKS4 unknown status code: 0x%02X", status)
-	}
-}
-
-// connectViaSOCKS5Proxy connects through a SOCKS5 proxy using golang.org/x/net/proxy
-func (t *Transport) connectViaSOCKS5Proxy(ctx context.Context, proxy *ProxyConfig, proxyAddr, targetAddr string, timeout time.Duration) (net.Conn, error) {
-	// Create SOCKS5 authentication if credentials provided
-	var auth *netproxy.Auth
-	if proxy.Username != "" {
-		auth = &netproxy.Auth{
-			User:     proxy.Username,
-			Password: proxy.Password,
-		}
-	}
-
-	// Create SOCKS5 dialer
-	dialer, err := netproxy.SOCKS5("tcp", proxyAddr, auth, &net.Dialer{Timeout: timeout})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create SOCKS5 dialer: %w", err)
-	}
-
-	// Dial target through SOCKS5 proxy
-	// Note: golang.org/x/net/proxy automatically resolves DNS via proxy by default
-	conn, err := dialer.Dial("tcp", targetAddr)
-	if err != nil {
-		return nil, fmt.Errorf("SOCKS5 connection failed: %w", err)
-	}
-
-	return conn, nil
+	return proxytunnel.DialHTTP(ctx, endpoint.Address, request, proxyTLS)
 }

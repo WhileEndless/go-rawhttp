@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -12,6 +13,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"strings"
@@ -158,15 +160,39 @@ func chromaLang(lang string) string {
 
 // ---- Content-Encoding decompression -------------------------------------
 
+const maxContentCodings = 8
+
+// Parse without allocating a token slice proportional to the header length.
+func contentCodings(header string) (parts []string, supported bool, err error) {
+	for token := range strings.SplitSeq(header, ",") {
+		name := strings.TrimSpace(token)
+		switch {
+		case name == "", strings.EqualFold(name, "identity"):
+			continue
+		case strings.EqualFold(name, "gzip"), strings.EqualFold(name, "x-gzip"),
+			strings.EqualFold(name, "br"), strings.EqualFold(name, "deflate"):
+			if len(parts) == maxContentCodings {
+				if err == nil {
+					err = fmt.Errorf("content encoding exceeds %d compression layers", maxContentCodings)
+				}
+				continue
+			}
+			parts = append(parts, strings.ToLower(name))
+		default:
+			return nil, false, nil
+		}
+	}
+	return parts, true, err
+}
+
 // Decompress decodes a Content-Encoding (gzip/deflate/br, possibly stacked) so
 // the renderer operates on the real payload. Output is capped at limit bytes
 // (decompression-bomb guard). On any failure it returns the input unchanged.
 func Decompress(body []byte, contentEncoding string, limit int64) []byte {
-	enc := strings.TrimSpace(strings.ToLower(contentEncoding))
-	if enc == "" || enc == "identity" {
+	parts, supported, err := contentCodings(contentEncoding)
+	if !supported || err != nil {
 		return body
 	}
-	parts := strings.Split(enc, ",")
 	cur := body
 	for i := len(parts) - 1; i >= 0; i-- {
 		dec, ok := decodeOne(cur, strings.TrimSpace(parts[i]), limit)
@@ -204,30 +230,82 @@ func decodeOne(data []byte, name string, limit int64) ([]byte, bool) {
 	default:
 		return nil, false
 	}
-	out, err := io.ReadAll(io.LimitReader(r, limit))
-	if err != nil {
+	// Probe beyond the boundary so reaching the limit cannot hide a
+	// truncated result or an error reported at the end of a coding.
+	probe := limit
+	if probe < math.MaxInt64 {
+		probe++
+	}
+	out, err := io.ReadAll(io.LimitReader(r, probe))
+	if err != nil || int64(len(out)) > limit {
 		return nil, false
 	}
 	return out, true
 }
 
-// DecompressStream wraps r with a streaming decompressor for the given
-// Content-Encoding (gzip/deflate/br). Unknown/empty encodings (or an init error)
-// return r as-is.
+// DecompressStream decodes a supported coding chain in reverse order.
+// An unknown coding preserves the original stream. Invalid encoded data
+// returns a read error, including failures while opening a decoder.
 func DecompressStream(r io.Reader, contentEncoding string) io.Reader {
-	switch strings.TrimSpace(strings.ToLower(contentEncoding)) {
-	case "gzip", "x-gzip":
-		if zr, err := gzip.NewReader(r); err == nil {
-			return zr
+	parts, supported, err := contentCodings(contentEncoding)
+	if !supported {
+		return r
+	}
+	if err != nil {
+		return &decodedStream{err: err}
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		name := parts[i]
+		input := bufio.NewReader(r)
+		var decoded io.Reader
+		var err error
+		switch name {
+		case "gzip", "x-gzip":
+			decoded, err = gzip.NewReader(input)
+		case "deflate":
+			// Some peers use raw DEFLATE. Peek without consuming bytes to
+			// distinguish a zlib header from a raw stream.
+			h, _ := input.Peek(2)
+			if len(h) == 2 && h[0]&15 == 8 && h[0]>>4 <= 7 && (int(h[0])<<8|int(h[1]))%31 == 0 {
+				decoded, err = zlib.NewReader(input)
+			} else {
+				decoded = flate.NewReader(input)
+			}
+		case "br":
+			decoded = brotli.NewReader(input)
 		}
-	case "deflate":
-		if zr, err := zlib.NewReader(r); err == nil {
-			return zr
-		}
-	case "br":
-		return brotli.NewReader(r)
+		r = &decodedStream{decoded: decoded, input: input, err: err}
 	}
 	return r
+}
+
+type decodedStream struct {
+	decoded io.Reader
+	input   *bufio.Reader
+	err     error
+}
+
+func (s *decodedStream) Read(p []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	n, err := s.decoded.Read(p)
+	if err == io.EOF {
+		// An inner decoder can finish before the enclosing coding has
+		// checked its checksum. Require EOF at every layer.
+		if _, end := s.input.Peek(1); end == nil {
+			err = fmt.Errorf("trailing bytes after compressed body")
+		} else {
+			err = end
+		}
+	}
+	if err != nil {
+		if closer, ok := s.decoded.(io.Closer); ok {
+			closer.Close()
+		}
+		s.err = err
+	}
+	return n, err
 }
 
 // DecodeCharset converts body to UTF-8 based on the Content-Type charset param.
@@ -313,7 +391,7 @@ func BinarySummary(body []byte, contentType string, p Painter) string {
 	if cfg, format, err := image.DecodeConfig(bytes.NewReader(body)); err == nil {
 		dims = fmt.Sprintf(", %dx%d %s", cfg.Width, cfg.Height, strings.ToUpper(format))
 	}
-	msg := fmt.Sprintf("[%d bytes of %s binary data not shown%s]", len(body), ct, dims)
+	msg := fmt.Sprintf("[%d bytes of %s binary data not shown%s]", len(body), SanitizeLine(ct), dims)
 	hint := "use --print-binary to print it raw, or -o <file> to save it"
 	return p.Warn(msg) + "\n" + p.Meta(hint) + "\n"
 }

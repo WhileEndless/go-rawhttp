@@ -4,9 +4,10 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
-	"net"
-	"strings"
-	"syscall"
+
+	"github.com/WhileEndless/go-rawhttp/internal/connstate"
+	rawerrors "github.com/WhileEndless/go-rawhttp/pkg/errors"
+	"golang.org/x/net/http2"
 )
 
 // Sentinel errors describing connection-level conditions that make an HTTP/2
@@ -26,59 +27,57 @@ var (
 	errStreamIDExhausted = stderrors.New("http2: stream ID exhausted")
 )
 
-// wrapStaleHTTP2Error wraps a cause with a stable, stale-classifiable message so
-// IsStaleConnError recognizes it even across the rawhttp package boundary (which
-// inspects err.Error()).
-func wrapStaleHTTP2Error(op string, cause error) error {
-	if cause == nil {
-		return fmt.Errorf("http2 stale connection: %s", op)
+func peerResetError(streamID uint32, code http2.ErrCode, previous error) error {
+	var cause error = http2.StreamError{StreamID: streamID, Code: code}
+	if previous != nil {
+		cause = stderrors.Join(cause, previous)
 	}
-	return fmt.Errorf("http2 stale connection: %s: %w", op, cause)
+	return rawerrors.NewProtocolError("stream reset", cause)
 }
 
-// IsStaleConnError reports whether err indicates a stale/closed HTTP/2 connection
-// that should be retried on a fresh connection. It mirrors the HTTP/1.1 classifier
-// in pkg/client and is intentionally tolerant: it matches both wrapped sentinels
-// and common network error strings so classification survives error wrapping and
-// the rawhttp package boundary.
+type staleConnError struct {
+	op    string
+	cause error
+}
+
+func (e *staleConnError) Error() string {
+	if e.cause == nil {
+		return fmt.Sprintf("http2 stale connection: %s", e.op)
+	}
+	return fmt.Sprintf("http2 stale connection: %s: %v", e.op, e.cause)
+}
+
+func (e *staleConnError) Unwrap() error { return e.cause }
+
+func wrapStaleHTTP2Error(op string, cause error) error {
+	return &staleConnError{op: op, cause: cause}
+}
+
+// IsStaleConnError reports whether a known shutdown signal or socket failure
+// makes an HTTP/2 connection unusable.
 func IsStaleConnError(err error) bool {
-	if err == nil {
+	if err == nil || rawerrors.IsProxyError(err) {
 		return false
 	}
 
-	// Wrapped sentinels (same-package callers).
-	if stderrors.Is(err, errConnClosed) ||
+	// Peer protocol errors take precedence over EOF and stale-looking debug text.
+	var reset http2.StreamError
+	var connErr http2.ConnectionError
+	if stderrors.As(err, &reset) || stderrors.As(err, &connErr) {
+		return false
+	}
+
+	var goAway http2.GoAwayError
+	if stderrors.As(err, &goAway) {
+		return goAway.ErrCode == http2.ErrCodeNo
+	}
+
+	var stale *staleConnError
+	return stderrors.As(err, &stale) ||
+		stderrors.Is(err, errConnClosed) ||
 		stderrors.Is(err, errGoAway) ||
-		stderrors.Is(err, errStreamIDExhausted) {
-		return true
-	}
-
-	// Low-level network conditions.
-	if stderrors.Is(err, io.EOF) ||
+		stderrors.Is(err, errStreamIDExhausted) ||
+		stderrors.Is(err, io.EOF) ||
 		stderrors.Is(err, io.ErrUnexpectedEOF) ||
-		stderrors.Is(err, net.ErrClosed) ||
-		stderrors.Is(err, syscall.EPIPE) ||
-		stderrors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-
-	// String markers (survive crossing the package boundary as plain text).
-	errStr := strings.ToLower(err.Error())
-	markers := []string{
-		"connection closed before response complete",
-		"server sent goaway",
-		"stream id exhausted",
-		"broken pipe",
-		"connection reset by peer",
-		"use of closed network connection",
-		"forcibly closed",
-		"connection was aborted",
-	}
-	for _, m := range markers {
-		if strings.Contains(errStr, m) {
-			return true
-		}
-	}
-
-	return false
+		connstate.IsClosed(err)
 }

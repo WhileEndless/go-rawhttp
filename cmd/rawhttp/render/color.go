@@ -8,7 +8,10 @@
 // own module/repository.
 package render
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // ANSI SGR codes used for header / structured colorization. Body syntax
 // highlighting is handled separately by chroma (see Highlight).
@@ -64,34 +67,28 @@ func (p Painter) Number(s string) string      { return p.Wrap(ansiMagenta, s) }
 func (p Painter) Proto(s string) string       { return p.Wrap(ansiBlue, s) }
 func (p Painter) Label(s string) string       { return p.Wrap(ansiCyan, s) }
 
-// Sanitize removes control characters (except newline and tab) from text
-// destined for the terminal, so hostile response bytes cannot inject ANSI escape
-// sequences and hijack the terminal. ESC (0x1b) and other C0 controls plus DEL
-// are dropped.
+// Sanitize prepares multiline text for display, preserving tabs and line feeds.
 func Sanitize(s string) string {
-	if !strings.ContainsFunc(s, isUnsafeControl) {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if isUnsafeControl(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return sanitizeText(s, true)
 }
 
-func isUnsafeControl(r rune) bool {
-	if r == '\n' || r == '\t' {
-		return false
-	}
-	return r < 0x20 || r == 0x7f
+// SanitizeLine prepares a single line of metadata for display.
+func SanitizeLine(s string) string {
+	return sanitizeText(s, false)
+}
+
+func sanitizeText(s string, multiline bool) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\t' && !(multiline && r == '\n') {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // ColorizeStatusLine colours an HTTP status line, e.g. "HTTP/2 301 Moved".
 func ColorizeStatusLine(line string, p Painter) string {
+	line = SanitizeLine(line)
 	if !p.On {
 		return line
 	}
@@ -107,6 +104,7 @@ func ColorizeStatusLine(line string, p Painter) string {
 // ColorizeHeaderLine colours a "Name: value" header (request or response),
 // special-casing cookies, auth and URL-bearing headers.
 func ColorizeHeaderLine(line string, p Painter) string {
+	line = SanitizeLine(line)
 	if !p.On {
 		return line
 	}
@@ -114,8 +112,9 @@ func ColorizeHeaderLine(line string, p Painter) string {
 	if !ok {
 		return line
 	}
-	value = strings.TrimLeft(value, " ")
-	return p.HeaderName(name) + p.Punct(": ") + colorizeHeaderValue(name, value, p)
+	content := strings.TrimLeft(value, " \t")
+	spacing := value[:len(value)-len(content)]
+	return p.HeaderName(name) + p.Punct(":") + spacing + colorizeHeaderValue(name, content, p)
 }
 
 func colorizeHeaderValue(name, value string, p Painter) string {
@@ -134,6 +133,7 @@ func colorizeHeaderValue(name, value string, p Painter) string {
 // ColorizeRequestStartLine colours a request line, e.g. "GET /a?x=1 HTTP/1.1",
 // including its query parameters.
 func ColorizeRequestStartLine(line string, p Painter) string {
+	line = SanitizeLine(line)
 	if !p.On {
 		return line
 	}
@@ -166,23 +166,18 @@ func colorizeQuery(query string, p Painter) string {
 
 func colorizeCookie(value string, p Painter) string {
 	parts := strings.Split(value, ";")
-	out := make([]string, 0, len(parts))
 	for i, part := range parts {
-		seg := strings.TrimSpace(part)
-		if seg == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(seg, "=")
+		k, v, ok := strings.Cut(part, "=")
 		switch {
 		case ok && i == 0:
-			out = append(out, p.Key(k)+p.Punct("=")+p.Value(v))
+			parts[i] = p.Key(k) + p.Punct("=") + p.Value(v)
 		case ok:
-			out = append(out, p.Meta(k)+p.Punct("=")+p.Meta(v))
+			parts[i] = p.Meta(k) + p.Punct("=") + p.Meta(v)
 		default:
-			out = append(out, p.Meta(seg))
+			parts[i] = p.Meta(part)
 		}
 	}
-	return strings.Join(out, p.Punct("; "))
+	return strings.Join(parts, p.Punct(";"))
 }
 
 func colorizeAuth(value string, p Painter) string {

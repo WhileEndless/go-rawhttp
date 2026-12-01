@@ -2,6 +2,7 @@ package http2
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -285,20 +286,28 @@ func (p *StreamProcessor) ProcessHeadersFrame(frame *HeadersFrame) error {
 		}
 	}
 
-	// Process headers
-	for name, value := range frame.Headers {
-		if name == ":status" {
-			// Parse status code
-			var status int
-			fmt.Sscanf(value, "%d", &status)
-			stream.Response.Status = status
-			stream.Response.HTTPVersion = "HTTP/2"
-		} else if !isConnectionSpecificHeader(name) {
-			// Add to response headers
-			stream.Response.Headers[name] = append(stream.Response.Headers[name], value)
+	status := frame.Headers[":status"]
+	fields := make(map[string][]string)
+	storeField := func(name, value string) {
+		if stream.Response.Status == 0 && name == ":status" {
+			status = value
+		} else if stream.Response.Status != 0 || (!strings.HasPrefix(name, ":") && !isConnectionSpecificHeader(name)) {
+			fields[name] = append(fields[name], value)
 		}
 	}
-
+	if len(frame.Fields) > 0 {
+		for _, field := range frame.Fields {
+			storeField(field.Name, field.Value)
+		}
+	} else {
+		for name, value := range frame.Headers {
+			storeField(name, value)
+		}
+	}
+	if err := stream.Response.applyHeaderBlock(status, fields, frame.Fields, frame.EndStream, 32); err != nil {
+		return err
+	}
+	stream.Response.HTTPVersion = "HTTP/2"
 	stream.HeadersReceived = true
 
 	// Update state (BUG-7: use thread-safe state access)

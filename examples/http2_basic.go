@@ -15,6 +15,7 @@ import (
 func main() {
 	// Create a new sender with HTTP/2 support
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 
 	// Example 1: Simple HTTP/2 GET request (auto-detection from request line)
 	fmt.Println("=== Example 1: Simple HTTP/2 GET ===")
@@ -36,6 +37,9 @@ Accept: text/html
 	}
 
 	resp1, err := sender.Do(ctx, request1, opts1)
+	if resp1 != nil {
+		defer resp1.Close()
+	}
 	if err != nil {
 		log.Printf("Error: %v", err)
 	} else {
@@ -64,6 +68,9 @@ Accept: application/json
 	}
 
 	resp2, err := sender.Do(ctx, request2, opts2)
+	if resp2 != nil {
+		defer resp2.Close()
+	}
 	if err != nil {
 		log.Printf("Error: %v", err)
 	} else {
@@ -93,8 +100,8 @@ Accept: */*
 		Protocol:    "http/2",
 		ConnTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second,
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			EnableServerPush:     false,    // Recommended for security
+		HTTP2Settings: &rawhttp.HTTP2TransportSettings{
+			DisableServerPush:    true,     // Recommended for security
 			EnableCompression:    true,     // HPACK compression
 			MaxConcurrentStreams: 100,      // Production default
 			InitialWindowSize:    4194304,  // 4MB window (production optimized)
@@ -105,6 +112,9 @@ Accept: */*
 	}
 
 	resp3, err := sender.Do(ctx, request3, opts3)
+	if resp3 != nil {
+		defer resp3.Close()
+	}
 	if err != nil {
 		log.Printf("Error: %v", err)
 	} else {
@@ -132,6 +142,9 @@ User-Agent: go-rawhttp/benchmark
 
 	start := time.Now()
 	resp4_1, err := sender.Do(ctx, request4, opts4_http1)
+	if resp4_1 != nil {
+		defer resp4_1.Close()
+	}
 	http1Time := time.Since(start)
 
 	if err == nil {
@@ -148,6 +161,9 @@ User-Agent: go-rawhttp/benchmark
 
 	start = time.Now()
 	resp4_2, err := sender.Do(ctx, request4, opts4_http2)
+	if resp4_2 != nil {
+		defer resp4_2.Close()
+	}
 	http2Time := time.Since(start)
 
 	if err == nil {

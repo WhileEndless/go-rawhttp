@@ -8,7 +8,7 @@ import (
 )
 
 func main() {
-	fmt.Println("=== Protocol Selection Test with Proxy ===\n")
+	fmt.Print("=== Protocol Selection Test with Proxy ===\n\n")
 
 	sender := rawhttp.NewSender()
 	ctx := context.Background()
@@ -40,7 +40,7 @@ func main() {
 		resp1.Raw.Close()
 	}
 
-	fmt.Println("\n============================================================\n")
+	fmt.Print("\n============================================================\n\n")
 
 	// Test 2: Explicit HTTP/2
 	fmt.Println("Test 2: Explicit Protocol = http/2")
@@ -69,7 +69,7 @@ func main() {
 		resp2.Raw.Close()
 	}
 
-	fmt.Println("\n============================================================\n")
+	fmt.Print("\n============================================================\n\n")
 	fmt.Println("Burpsuite'te şimdi 2 istek görmelisin:")
 	fmt.Println("  - 1. İstek: HTTP/1.1 (eğer kod doğruysa)")
 	fmt.Println("  - 2. İstek: HTTP/2")

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,14 +36,14 @@ const (
 // Error represents a structured error with context information.
 // This provides detailed transport-layer error classification for debugging and error handling.
 type Error struct {
-	Type      ErrorType `json:"type"`      // Error category (dns, tcp, tls, etc.)
-	Op        string    `json:"op"`        // Operation that failed (dial, handshake, read, write, etc.)
-	Message   string    `json:"message"`   // Human-readable error message
+	Type      ErrorType `json:"type"`            // Error category (dns, tcp, tls, etc.)
+	Op        string    `json:"op"`              // Operation that failed (dial, handshake, read, write, etc.)
+	Message   string    `json:"message"`         // Human-readable error message
 	Cause     error     `json:"cause,omitempty"` // Underlying error
 	Host      string    `json:"host,omitempty"`  // Target host
 	Port      int       `json:"port,omitempty"`  // Target port
 	Addr      string    `json:"addr,omitempty"`  // Full address (host:port)
-	Timestamp time.Time `json:"timestamp"` // When the error occurred
+	Timestamp time.Time `json:"timestamp"`       // When the error occurred
 }
 
 // TransportError is an alias for Error, provided for API compatibility
@@ -67,7 +68,7 @@ func (e *Error) Error() string {
 		parts = append(parts, e.Addr)
 	} else if e.Host != "" {
 		if e.Port > 0 {
-			parts = append(parts, fmt.Sprintf("%s:%d", e.Host, e.Port))
+			parts = append(parts, net.JoinHostPort(e.Host, strconv.Itoa(e.Port)))
 		} else {
 			parts = append(parts, e.Host)
 		}
@@ -113,7 +114,7 @@ func NewDNSError(host string, cause error) *Error {
 
 // NewConnectionError creates a connection error.
 func NewConnectionError(host string, port int, cause error) *Error {
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	return &Error{
 		Type:      ErrorTypeConnection,
 		Op:        "dial",
@@ -128,7 +129,7 @@ func NewConnectionError(host string, port int, cause error) *Error {
 
 // NewTLSError creates a TLS handshake error.
 func NewTLSError(host string, port int, cause error) *Error {
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	return &Error{
 		Type:      ErrorTypeTLS,
 		Op:        "handshake",
@@ -147,6 +148,27 @@ func NewTimeoutError(operation string, timeout time.Duration) *Error {
 		Type:      ErrorTypeTimeout,
 		Op:        operation,
 		Message:   fmt.Sprintf("operation timed out after %v", timeout),
+		Timestamp: time.Now(),
+	}
+}
+
+// ErrHTTP2NotNegotiated means a completed TLS handshake did not select h2.
+var ErrHTTP2NotNegotiated = errors.New("server does not support HTTP/2")
+
+// HTTP2NegotiationError records the ALPN result of a successful handshake.
+type HTTP2NegotiationError struct {
+	Selected string
+}
+
+func (e *HTTP2NegotiationError) Error() string { return ErrHTTP2NotNegotiated.Error() }
+func (e *HTTP2NegotiationError) Unwrap() error { return ErrHTTP2NotNegotiated }
+
+func NewHTTP2NegotiationError(selected string) *Error {
+	return &Error{
+		Type:      ErrorTypeProtocol,
+		Op:        "alpn",
+		Message:   fmt.Sprintf("expected h2, ALPN selected %q", selected),
+		Cause:     &HTTP2NegotiationError{Selected: selected},
 		Timestamp: time.Now(),
 	}
 }
@@ -193,34 +215,66 @@ func NewValidationError(message string) *Error {
 
 // IsTimeoutError checks if an error is a timeout error.
 func IsTimeoutError(err error) bool {
-	if e, ok := err.(*Error); ok {
-		return e.Type == ErrorTypeTimeout
-	}
-	// Also check for net timeout errors
-	if netErr, ok := err.(net.Error); ok {
-		return netErr.Timeout()
-	}
-	// Check for context deadline exceeded
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, &Error{Type: ErrorTypeTimeout}) {
 		return true
 	}
-	return false
+	// Also check for net timeout errors
+	return errors.Is(err, context.DeadlineExceeded) || anyNetworkError(err, net.Error.Timeout)
 }
 
-// IsTemporaryError checks if an error is temporary.
-func IsTemporaryError(err error) bool {
-	if netErr, ok := err.(net.Error); ok {
-		return netErr.Temporary()
+// anyNetworkError checks every branch, including causes behind another net.Error.
+func anyNetworkError(err error, matches func(net.Error) bool) bool {
+	for err != nil {
+		if e, ok := err.(net.Error); ok && matches(e) {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, cause := range joined.Unwrap() {
+				if anyNetworkError(cause, matches) {
+					return true
+				}
+			}
+			return false
+		}
+		err = errors.Unwrap(err)
 	}
 	return false
 }
 
-// GetErrorType returns the error type if it's a structured error.
+// IsTemporaryError reports whether any network cause reports Temporary.
+func IsTemporaryError(err error) bool { return anyNetworkError(err, net.Error.Temporary) }
+
+func (e *Error) errorType() ErrorType {
+	if e == nil {
+		return ""
+	}
+	return e.Type
+}
+func (e *ProxyError) errorType() ErrorType { return ErrorTypeProxy }
+
+// GetErrorType returns the first library category in standard error-tree order.
 func GetErrorType(err error) ErrorType {
-	if e, ok := err.(*Error); ok {
-		return e.Type
+	var classified interface{ errorType() ErrorType }
+	if errors.As(err, &classified) {
+		return classified.errorType()
 	}
 	return ""
+}
+
+// WithContextCause preserves an operation failure together with the cancellation
+// sentinel and any distinct cause supplied by the caller.
+func WithContextCause(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	cause := context.Cause(ctx)
+	if !errors.Is(err, cause) {
+		err = errors.Join(err, cause)
+	}
+	if stopped := ctx.Err(); !errors.Is(err, stopped) {
+		err = errors.Join(err, stopped)
+	}
+	return err
 }
 
 // IsContextCanceled checks if an error is due to context cancellation.
@@ -270,6 +324,16 @@ func (e *ProxyError) Error() string {
 // Unwrap returns the underlying error for error chain compatibility.
 func (e *ProxyError) Unwrap() error {
 	return e.Err
+}
+
+// ProxyConnectStatusError describes an HTTP proxy refusal to open a tunnel.
+type ProxyConnectStatusError struct {
+	StatusCode int
+	Status     string
+}
+
+func (e *ProxyConnectStatusError) Error() string {
+	return fmt.Sprintf("proxy CONNECT failed: %s", e.Status)
 }
 
 // NewProxyError creates a new ProxyError with the specified details.

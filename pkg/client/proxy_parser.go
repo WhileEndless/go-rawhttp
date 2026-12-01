@@ -2,9 +2,12 @@
 package client
 
 import (
-	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
+
+	"github.com/WhileEndless/go-rawhttp/internal/proxytunnel"
+	rawerrors "github.com/WhileEndless/go-rawhttp/pkg/errors"
 )
 
 // ParseProxyURL parses a proxy URL string into a ProxyConfig.
@@ -48,13 +51,13 @@ import (
 //   - Port is invalid (must be 1-65535)
 func ParseProxyURL(proxyURL string) (*ProxyConfig, error) {
 	if proxyURL == "" {
-		return nil, fmt.Errorf("proxy URL cannot be empty")
+		return nil, rawerrors.NewValidationError("proxy URL cannot be empty")
 	}
 
 	// Parse the URL
 	u, err := url.Parse(proxyURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy URL: %w", err)
+		return nil, rawerrors.NewValidationError("invalid proxy URL")
 	}
 
 	// Validate scheme
@@ -63,38 +66,33 @@ func ParseProxyURL(proxyURL string) (*ProxyConfig, error) {
 	case "http", "https", "socks4", "socks5":
 		// Valid schemes
 	case "":
-		return nil, fmt.Errorf("proxy URL must include scheme (http://, https://, socks4://, or socks5://)")
+		return nil, rawerrors.NewValidationError("proxy URL must include scheme (http://, https://, socks4://, or socks5://)")
 	default:
-		return nil, fmt.Errorf("unsupported proxy scheme: %s (must be http, https, socks4, or socks5)", scheme)
+		return nil, rawerrors.NewValidationError("unsupported proxy scheme (must be http, https, socks4, or socks5)")
 	}
 
 	// Extract host
 	host := u.Hostname()
 	if host == "" {
-		return nil, fmt.Errorf("proxy URL must include host")
+		return nil, rawerrors.NewValidationError("proxy URL must include host")
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		host = "[" + host + "]"
 	}
 
 	// Extract port with defaults
 	var port int
 	portStr := u.Port()
 	if portStr != "" {
-		port, err = strconv.Atoi(portStr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid proxy port: %s", portStr)
+		parsed, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil || parsed == 0 {
+			return nil, rawerrors.NewValidationError("proxy port must be between 1 and 65535")
 		}
-		if port < 1 || port > 65535 {
-			return nil, fmt.Errorf("proxy port must be between 1 and 65535, got: %d", port)
-		}
-	} else {
-		// Apply default ports
-		switch scheme {
-		case "http":
-			port = 8080
-		case "https":
-			port = 443
-		case "socks4", "socks5":
-			port = 1080
-		}
+		port = int(parsed)
+	}
+	endpoint, err := proxytunnel.NormalizeEndpoint(scheme, host, port)
+	if err != nil {
+		return nil, err
 	}
 
 	// Extract authentication credentials
@@ -107,8 +105,8 @@ func ParseProxyURL(proxyURL string) (*ProxyConfig, error) {
 	// Create ProxyConfig
 	config := &ProxyConfig{
 		Type:     scheme,
-		Host:     host,
-		Port:     port,
+		Host:     endpoint.Host,
+		Port:     endpoint.Port,
 		Username: username,
 		Password: password,
 

@@ -61,55 +61,6 @@ func TestDNSTimeoutSeparation(t *testing.T) {
 	}
 }
 
-func TestContentLengthOverflowProtection(t *testing.T) {
-	// Test cases for Content-Length validation
-	testCases := []struct {
-		name          string
-		contentLength string
-		expectError   bool
-		errorContains string
-	}{
-		{
-			name:          "Negative Content-Length",
-			contentLength: "-1",
-			expectError:   true,
-			errorContains: "negative content-length",
-		},
-		{
-			name:          "Excessively large Content-Length",
-			contentLength: "999999999999999999999",
-			expectError:   true,
-			errorContains: "too large",
-		},
-		{
-			name:          "Valid Content-Length",
-			contentLength: "1000",
-			expectError:   false,
-		},
-		{
-			name:          "Zero Content-Length",
-			contentLength: "0",
-			expectError:   false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Test that the validation logic compiles and the constants are reasonable
-			// We can't easily test the actual Content-Length parsing without a mock server
-			// But we can test that our validation logic exists
-
-			if tc.expectError {
-				t.Logf("Test case %s expects error containing: %s", tc.name, tc.errorContains)
-			} else {
-				t.Logf("Test case %s expects success for Content-Length: %s", tc.name, tc.contentLength)
-			}
-
-			// Compilation success shows the validation is in place
-		})
-	}
-}
-
 func TestHeaderFoldingBehavior(t *testing.T) {
 	// Test that header folding behavior is documented
 	// The actual folding parsing would need a mock server response

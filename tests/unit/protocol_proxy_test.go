@@ -1,7 +1,14 @@
 package unit
 
 import (
+	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/WhileEndless/go-rawhttp"
@@ -108,77 +115,64 @@ func TestProtocolDetectionWithProxy(t *testing.T) {
 	}
 }
 
-// TestHTTP2TransportNextProtosRespect validates that HTTP/2 transport respects user's NextProtos
-func TestHTTP2TransportNextProtosRespect(t *testing.T) {
-	tests := []struct {
-		name            string
-		tlsNextProtos   []string
-		expectH2Added   bool
-		description     string
+func TestOriginALPNOffer(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol string
+		offer, want    []string
+		success        bool
 	}{
-		{
-			name:            "Empty NextProtos - should add h2 and http/1.1",
-			tlsNextProtos:   nil,
-			expectH2Added:   true,
-			description:     "When NextProtos is empty, HTTP/2 transport should add default protocols",
-		},
-		{
-			name:            "NextProtos with h2 already - should not modify",
-			tlsNextProtos:   []string{"h2", "http/1.1"},
-			expectH2Added:   false,
-			description:     "When h2 is already present, should not modify NextProtos",
-		},
-		{
-			name:            "NextProtos with http/1.1 only - ISSUE: currently adds h2",
-			tlsNextProtos:   []string{"http/1.1"},
-			expectH2Added:   true,
-			description:     "ISSUE: When user explicitly sets http/1.1 only, HTTP/2 transport currently adds h2 anyway",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create TLS config
-			var tlsConfig *tls.Config
-			if tt.tlsNextProtos != nil {
-				tlsConfig = &tls.Config{
-					NextProtos:         tt.tlsNextProtos,
-					InsecureSkipVerify: true,
+		{"h2-default", "http/2", nil, []string{"h2", "http/1.1"}, true},
+		{"h2-explicit-h1", "http/2", []string{"http/1.1"}, []string{"http/1.1"}, false},
+		{"h2-empty", "http/2", []string{}, nil, false},
+		{"h2-order", "http/2", []string{"http/1.1", "h2"}, []string{"http/1.1", "h2"}, true},
+		{"h1-default", "http/1.1", nil, []string{"http/1.1"}, true},
+		{"h1-empty", "http/1.1", []string{}, nil, true},
+		{"h1-peer-selects-h2", "http/1.1", []string{"h2", "http/1.1"}, []string{"h2", "http/1.1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			offers := make(chan []string, 1)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			server.EnableHTTP2 = true
+			server.TLS = &tls.Config{
+				NextProtos: []string{"h2", "http/1.1"},
+				GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+					offers <- slices.Clone(hello.SupportedProtos)
+					return nil, nil
+				},
+			}
+			server.StartTLS()
+			defer server.Close()
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			addr := server.Listener.Addr().(*net.TCPAddr)
+			opts := rawhttp.DefaultOptions("https", addr.IP.String(), addr.Port)
+			opts.Protocol = tc.protocol
+			opts.TLSConfig = &tls.Config{RootCAs: roots, NextProtos: tc.offer}
+			s := rawhttp.NewSender()
+			defer s.Close()
+			resp, err := s.Do(context.Background(), []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), opts)
+			if resp != nil {
+				defer resp.Close()
+			}
+			select {
+			case got := <-offers:
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("offered %q, want %q", got, tc.want)
 				}
+			default:
+				t.Fatal("server did not observe TLS handshake")
 			}
-
-			// Document the current behavior
-			t.Logf("Test: %s", tt.name)
-			t.Logf("Description: %s", tt.description)
-			if tlsConfig != nil {
-				t.Logf("Input NextProtos: %v", tlsConfig.NextProtos)
-			} else {
-				t.Logf("Input NextProtos: nil")
+			if tc.success {
+				if err != nil || resp == nil || resp.StatusCode != 204 || requests.Load() != 1 {
+					t.Fatalf("response %v, error %v", resp, err)
+				}
+			} else if resp != nil || rawhttp.GetErrorType(err) != "protocol" || requests.Load() != 0 {
+				t.Fatalf("incompatible negotiation returned %v, error %v, requests %d", resp, err, requests.Load())
 			}
-
-			// Note: The actual modification happens in pkg/http2/transport.go -> connectTLS()
-			// Lines 255-269 show the problematic behavior:
-			// if len(tlsConfig.NextProtos) == 0 {
-			//     tlsConfig.NextProtos = []string{"h2", "http/1.1"}
-			// } else {
-			//     // Check if h2 is already present
-			//     hasH2 := false
-			//     for _, proto := range tlsConfig.NextProtos {
-			//         if proto == "h2" {
-			//             hasH2 = true
-			//             break
-			//         }
-			//     }
-			//     if !hasH2 {
-			//         // Prepend h2 to the list - THIS IS THE ISSUE
-			//         tlsConfig.NextProtos = append([]string{"h2"}, tlsConfig.NextProtos...)
-			//     }
-			// }
-
-			// This test documents the issue but doesn't execute the actual code
-			// The fix should:
-			// 1. Respect user's NextProtos when explicitly set
-			// 2. OR automatically detect that http/1.1 is desired and switch to HTTP/1.1 client
 		})
 	}
 }

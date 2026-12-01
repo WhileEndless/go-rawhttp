@@ -2,20 +2,28 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"os"
 	"time"
 
 	rawhttp "github.com/WhileEndless/go-rawhttp"
 )
 
 func main() {
-	fmt.Println("=== Simple Connection Pooling Test (No Proxy) ===\n")
+	host := flag.String("host", "", "HTTPS server hostname for the pooling test")
+	flag.Parse()
+	if *host == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
+	fmt.Print("=== Simple Connection Pooling Test (No Proxy) ===\n\n")
 
 	sender := rawhttp.NewSender()
 	ctx := context.Background()
 
 	opts := rawhttp.Options{
-		Host:            "cyberwise.com",
+		Host:            *host,
 		Port:            443,
 		Scheme:          "https",
 		Protocol:        "http/1.1",
@@ -23,7 +31,7 @@ func main() {
 		InsecureTLS:     true,
 	}
 
-	rawReq := []byte("GET / HTTP/1.1\r\nHost: cyberwise.com\r\n\r\n")
+	rawReq := []byte("GET / HTTP/1.1\r\nHost: " + *host + "\r\n\r\n")
 
 	// Request 1
 	fmt.Println("Making Request 1...")

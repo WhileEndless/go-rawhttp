@@ -8,11 +8,33 @@ import (
 	"time"
 
 	rawhttp "github.com/WhileEndless/go-rawhttp"
+	rawerrors "github.com/WhileEndless/go-rawhttp/pkg/errors"
 )
 
 // BuildOptions maps the parsed Config onto rawhttp.Options for the given target.
 func BuildOptions(cfg *Config, t *target) (rawhttp.Options, error) {
 	opts := rawhttp.DefaultOptions(t.scheme, t.host, t.port)
+	opts.HTTP1MaxResponseHeaderBytes = cfg.HTTP1MaxResponseHeaderBytes
+	opts.MaxInformationalResponses = cfg.MaxInformationalResponses
+	opts.HTTP2ControlWriteTimeout = cfg.HTTP2ControlWriteTimeout
+	opts.HTTP1CaptureMismatchedBody = cfg.CaptureMismatchedBody
+	opts.HTTP2CaptureMismatchedBody = cfg.CaptureMismatchedBody
+
+	if cfg.BodyMemLimit != "" {
+		limit, err := parseSize(cfg.BodyMemLimit)
+		if err != nil {
+			return opts, fmt.Errorf("--body-mem-limit: expected positive bytes or K/M/G suffix, got %q", cfg.BodyMemLimit)
+		}
+		opts.BodyMemLimit = limit
+	}
+
+	if cfg.MaxResponseBodyBytes != "" {
+		limit, err := parseSize(cfg.MaxResponseBodyBytes)
+		if err != nil {
+			return opts, fmt.Errorf("--max-response-body-bytes: expected positive bytes or K/M/G suffix, got %q", cfg.MaxResponseBodyBytes)
+		}
+		opts.MaxResponseBodyBytes = limit
+	}
 
 	if cfg.Insecure {
 		opts.InsecureTLS = true
@@ -35,9 +57,8 @@ func BuildOptions(cfg *Config, t *target) (rawhttp.Options, error) {
 		opts.DisableReadDeadlineFallback = true
 	}
 
-	if cfg.Reuse {
-		opts.ReuseConnection = true
-	}
+	opts.ReuseConnection = cfg.Reuse
+	opts.DisableStaleRetry = cfg.DisableStaleRetry
 
 	// Protocol selection.
 	//   --http2-prior-knowledge : force HTTP/2, no fallback (error if unsupported).
@@ -47,10 +68,12 @@ func BuildOptions(cfg *Config, t *target) (rawhttp.Options, error) {
 	//   (none)                   : HTTP/1.1 (curl's default; no HTTP/2 attempt).
 	switch {
 	case cfg.HTTP2Prior:
+		opts.HTTP2PriorKnowledge = true
 		opts.Protocol = "http/2"
 	case cfg.HTTP2:
 		opts.Protocol = "http/2"
 		opts.EnableProtocolFallback = true
+		opts.RetryH2CUpgradeWithPriorKnowledge = cfg.RetryH2CUpgrade
 	case cfg.HTTP11:
 		opts.Protocol = "http/1.1"
 	}
@@ -73,9 +96,15 @@ func BuildOptions(cfg *Config, t *target) (rawhttp.Options, error) {
 
 	// Proxy.
 	if cfg.Proxy != "" {
-		proxy := rawhttp.ParseProxyURL(cfg.Proxy)
-		if proxy == nil {
-			return opts, fmt.Errorf("could not parse proxy URL %q", cfg.Proxy)
+		proxy, err := rawhttp.ParseProxyURLChecked(cfg.Proxy)
+		if err != nil {
+			return opts, err
+		}
+		if cfg.ProxyResolveDNS {
+			if proxy.Type == "socks4" {
+				return opts, fmt.Errorf("--proxy-resolve-dns requires an HTTP, HTTPS, or SOCKS5 proxy")
+			}
+			proxy.ResolveDNSViaProxy = true
 		}
 		if cfg.ProxyUser != "" {
 			user, pass, _ := strings.Cut(cfg.ProxyUser, ":")
@@ -97,7 +126,7 @@ func BuildOptions(cfg *Config, t *target) (rawhttp.Options, error) {
 	if cfg.CACert != "" {
 		pem, err := os.ReadFile(cfg.CACert)
 		if err != nil {
-			return opts, fmt.Errorf("could not read CA certificate %q: %w", cfg.CACert, err)
+			return opts, rawerrors.NewIOError("reading CA certificate", err)
 		}
 		opts.CustomCACerts = [][]byte{pem}
 	}
@@ -116,6 +145,28 @@ func BuildOptions(cfg *Config, t *target) (rawhttp.Options, error) {
 			return opts, err
 		}
 		opts.MaxTLSVersion = v
+	}
+
+	if cfg.TLS12Ciphers != nil {
+		if len(cfg.TLS12Ciphers) == 0 || opts.MinTLSVersion >= tls.VersionTLS13 {
+			return opts, fmt.Errorf("--tls12-ciphers requires a nonempty list and TLS 1.2 or earlier")
+		}
+		available := make(map[string]uint16)
+		for _, suite := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
+			for _, version := range suite.SupportedVersions {
+				if version <= tls.VersionTLS12 {
+					available[suite.Name] = suite.ID
+					break
+				}
+			}
+		}
+		for _, name := range cfg.TLS12Ciphers {
+			id, ok := available[strings.TrimSpace(name)]
+			if !ok {
+				return opts, fmt.Errorf("--tls12-ciphers: unsupported TLS 1.0–1.2 suite %q", name)
+			}
+			opts.CipherSuites = append(opts.CipherSuites, id)
+		}
 	}
 
 	return opts, nil

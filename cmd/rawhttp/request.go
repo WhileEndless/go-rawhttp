@@ -6,13 +6,19 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
+	"net"
 	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/WhileEndless/go-rawhttp/internal/http2target"
+	rawerrors "github.com/WhileEndless/go-rawhttp/pkg/errors"
+	"golang.org/x/net/http/httpguts"
 )
 
 // target captures everything about the connection endpoint derived from a URL.
@@ -37,7 +43,7 @@ func parseTarget(raw string) (*target, *url.URL, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not parse URL %q: %w", raw, err)
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return nil, nil, fmt.Errorf("could not parse host from URL %q", raw)
 	}
 
@@ -47,14 +53,18 @@ func parseTarget(raw string) (*target, *url.URL, error) {
 	}
 	t.port = defaultPort(t.scheme)
 	if p := u.Port(); p != "" {
-		fmt.Sscanf(p, "%d", &t.port)
+		port, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || port == 0 {
+			return nil, nil, fmt.Errorf("target port must be between 1 and 65535")
+		}
+		t.port = int(port)
 	}
 
 	path := u.EscapedPath()
 	if path == "" {
 		path = "/"
 	}
-	if u.RawQuery != "" {
+	if u.ForceQuery || u.RawQuery != "" {
 		path += "?" + u.RawQuery
 	}
 	t.path = path
@@ -72,18 +82,20 @@ func defaultPort(scheme string) int {
 // is the default for the scheme (matching curl).
 func (t *target) hostHeader() string {
 	if t.port == defaultPort(t.scheme) {
+		if strings.Contains(t.host, ":") {
+			return "[" + t.host + "]"
+		}
 		return t.host
 	}
-	return fmt.Sprintf("%s:%d", t.host, t.port)
+	return net.JoinHostPort(t.host, strconv.Itoa(t.port))
 }
 
 // BuildRequest assembles the raw HTTP/1.1 request bytes for the given config
 // and target. It returns the full request bytes plus the "head" lines (request
-// line + headers) for verbose output. When --raw-request is set the file is
-// sent verbatim.
+// line + headers) for verbose output. The --raw-request input path normalizes header line endings.
 func BuildRequest(cfg *Config, t *target, u *url.URL) (full []byte, headLines []string, err error) {
 	if cfg.RawRequest != "" {
-		return buildRawRequest(cfg.RawRequest)
+		return buildRawRequest(cfg.RawRequest, cfg.MaxRawRequestBytes, cfg.RejectRawNormalization)
 	}
 
 	// 1. Build the body first so we know Content-Length / Content-Type.
@@ -97,7 +109,9 @@ func BuildRequest(cfg *Config, t *target, u *url.URL) (full []byte, headLines []
 	method := cfg.Method
 	if cfg.Get && len(body) > 0 {
 		sep := "?"
-		if strings.Contains(path, "?") {
+		if u.ForceQuery && u.RawQuery == "" {
+			sep = ""
+		} else if strings.Contains(path, "?") {
 			sep = "&"
 		}
 		path += sep + string(body)
@@ -108,12 +122,15 @@ func BuildRequest(cfg *Config, t *target, u *url.URL) (full []byte, headLines []
 		}
 	}
 
+	// Every explicit body source supplies an implied media type, even at zero bytes.
+	hasBody := autoContentType != "" && !cfg.Get
+
 	// 3. Resolve method.
 	if method == "" {
 		switch {
 		case cfg.Head:
 			method = "HEAD"
-		case len(body) > 0:
+		case hasBody:
 			method = "POST"
 		default:
 			method = "GET"
@@ -175,10 +192,8 @@ func BuildRequest(cfg *Config, t *target, u *url.URL) (full []byte, headLines []
 	// curl) — we never silently override it. Content-Length is auto-computed only
 	// when the user did not provide one (and not for chunked bodies), unless
 	// --no-content-length suppresses the automatic header entirely.
-	if len(body) > 0 {
-		if autoContentType != "" {
-			emitDefault("Content-Type", autoContentType)
-		}
+	if hasBody {
+		emitDefault("Content-Type", autoContentType)
 		if !userSet["content-length"] && !userSet["transfer-encoding"] && !cfg.NoContentLength {
 			emit("Content-Length", fmt.Sprintf("%d", len(body)))
 		}
@@ -188,7 +203,7 @@ func BuildRequest(cfg *Config, t *target, u *url.URL) (full []byte, headLines []
 	// size: the server will likely reject the request, and the usual cause is the
 	// body being truncated at a NUL byte on the command line (the @file hint fixes
 	// it). We do NOT override the value — a raw tool must send exactly what was asked.
-	if len(body) > 0 && userSet["content-length"] && (!cfg.Silent || cfg.Verbose) {
+	if hasBody && userSet["content-length"] && (!cfg.Silent || cfg.Verbose) {
 		if cl, ok := headerInt(cfg.Headers, "Content-Length"); ok && cl != int64(len(body)) {
 			fmt.Fprintf(os.Stderr,
 				"rawhttp: warning: Content-Length (%d) does not match the request body size (%d) — the body is likely truncated (e.g. a NUL byte cut it on the command line). Send the body from a file: --data-binary @file\n",
@@ -211,37 +226,87 @@ func BuildRequest(cfg *Config, t *target, u *url.URL) (full []byte, headLines []
 	head.WriteString("\r\n")
 	headBytes := head.Bytes()
 
-	fullBuf := append([]byte{}, headBytes...)
-	fullBuf = append(fullBuf, body...)
-
 	headLines = splitCRLFLines(string(headBytes))
-	return fullBuf, headLines, nil
+	// A buffered multipart file often leaves room for the request head.
+	// Reuse that allocation instead of duplicating the entire upload.
+	if cap(body)-len(body) >= len(headBytes) {
+		full = body[:len(body)+len(headBytes)]
+		copy(full[len(headBytes):], body)
+		copy(full, headBytes)
+		return full, headLines, nil
+	}
+	return append(headBytes, body...), headLines, nil
 }
 
 // buildRawRequest reads a complete raw HTTP request from a file (or stdin when
 // path is "-"), normalises line endings, and guarantees a header terminator.
-func buildRawRequest(path string) ([]byte, []string, error) {
+func buildRawRequest(path string, limit int64, rejectNormalization bool) ([]byte, []string, error) {
+	input, err := readRawInput(path, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	full, err := prepareRawInput(input, rejectNormalization)
+	if err != nil {
+		return nil, nil, err
+	}
+	headEnd := bytes.Index(full, []byte("\r\n\r\n"))
+	return full, splitCRLFLines(string(full[:headEnd+2])), nil
+}
+
+func readRawInput(path string, limit int64) ([]byte, error) {
 	var raw []byte
 	var err error
-	if path == "-" {
-		raw, err = io.ReadAll(os.Stdin)
-	} else {
+	if path != "-" && limit == 0 {
 		raw, err = os.ReadFile(path)
+	} else {
+		input := os.Stdin
+		if path != "-" {
+			input, err = os.Open(path)
+			if err != nil {
+				return nil, fmt.Errorf("could not open raw request: %w", err)
+			}
+			defer input.Close()
+		}
+		if limit > 0 {
+			raw, err = readPreview(input, limit)
+			if int64(len(raw)) > limit {
+				return nil, rawerrors.NewValidationError(fmt.Sprintf("raw request exceeds %d input bytes", limit))
+			}
+		} else {
+			raw, err = io.ReadAll(input)
+		}
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("could not read raw request: %w", err)
+		return nil, fmt.Errorf("could not read raw request: %w", err)
 	}
-	// Normalise bare LF to CRLF without doubling existing CRLF.
-	s := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\n", "\r\n")
-	if !strings.Contains(s, "\r\n\r\n") {
-		s += "\r\n\r\n"
-	}
-	full := []byte(s)
+	return raw, nil
+}
 
-	headEnd := bytes.Index(full, []byte("\r\n\r\n"))
-	headLines := splitCRLFLines(string(full[:headEnd+2]))
-	return full, headLines, nil
+func prepareRawInput(raw []byte, rejectNormalization bool) ([]byte, error) {
+	// Normalize only the header section. Binary payloads can contain LF bytes.
+	end := bytes.Index(raw, []byte("\r\n\r\n"))
+	n := 4
+	head := raw
+	if end >= 0 {
+		head = raw[:end]
+	}
+	if lf := bytes.Index(head, []byte("\n\n")); lf >= 0 {
+		end, n = lf, 2
+		head = raw[:end]
+	}
+	text := strings.ReplaceAll(string(head), "\r\n", "\n")
+	text = strings.TrimRight(text, "\n")
+	normalized := strings.ReplaceAll(text, "\n", "\r\n") + "\r\n\r\n"
+	if end >= 0 && normalized == string(raw[:end+n]) {
+		return raw, nil
+	}
+	if rejectNormalization {
+		return nil, rawerrors.NewValidationError("raw request requires header normalization")
+	}
+	if end < 0 {
+		return []byte(normalized), nil
+	}
+	return append([]byte(normalized), raw[end+n:]...), nil
 }
 
 // buildBody assembles the request body from -d / --data-binary / --data-raw or
@@ -251,54 +316,41 @@ func buildBody(cfg *Config) ([]byte, string, error) {
 		return buildMultipart(cfg.Forms)
 	}
 
-	var parts []string
-	// -d : strip newlines/CR, support @file
-	for _, d := range cfg.Data {
-		v, err := readDataArg(d, true)
+	parts := make([][]byte, 0, len(cfg.Data))
+	for _, arg := range cfg.Data {
+		part, err := arg.decode()
 		if err != nil {
 			return nil, "", err
 		}
-		parts = append(parts, v)
-	}
-	// --data-binary : raw, support @file
-	for _, d := range cfg.DataBinary {
-		v, err := readDataArg(d, false)
-		if err != nil {
-			return nil, "", err
-		}
-		parts = append(parts, v)
-	}
-	// --data-raw : literal, '@' not special
-	parts = append(parts, cfg.DataRaw...)
-	// --data-hex / --data-base64 : decoded to raw bytes; safe for NUL/binary
-	// bodies that the shell would otherwise truncate at a NUL byte.
-	for _, d := range cfg.DataHex {
-		v, err := readEncodedDataArg(d, decodeHex)
-		if err != nil {
-			return nil, "", err
-		}
-		parts = append(parts, v)
-	}
-	for _, d := range cfg.DataBase64 {
-		v, err := readEncodedDataArg(d, decodeBase64)
-		if err != nil {
-			return nil, "", err
-		}
-		parts = append(parts, v)
-	}
-	// --data-urlencode : URL-encode per curl rules
-	for _, d := range cfg.DataURLEnc {
-		v, err := urlencodeDataArg(d)
-		if err != nil {
-			return nil, "", err
-		}
-		parts = append(parts, v)
+		parts = append(parts, part)
 	}
 
 	if len(parts) == 0 {
 		return nil, "", nil
 	}
-	return []byte(strings.Join(parts, "&")), "application/x-www-form-urlencoded", nil
+	const contentType = "application/x-www-form-urlencoded"
+	if len(parts) == 1 {
+		return parts[0], contentType, nil
+	}
+	return bytes.Join(parts, []byte("&")), contentType, nil
+}
+
+func (arg dataArgument) decode() ([]byte, error) {
+	switch arg.flag {
+	case "data", "data-binary":
+		return readDataArg(arg.value, arg.flag == "data")
+	case "data-raw":
+		return []byte(arg.value), nil
+	case "data-hex":
+		return readEncodedDataArg(arg.value, decodeHex)
+	case "data-base64":
+		return readEncodedDataArg(arg.value, decodeBase64)
+	case "data-urlencode":
+		value, err := urlencodeDataArg(arg.value)
+		return []byte(value), err
+	default:
+		return nil, fmt.Errorf("unknown data option %q", arg.flag)
+	}
 }
 
 // urlencodeDataArg implements curl's --data-urlencode forms:
@@ -335,7 +387,7 @@ func normalizeRange(r string) string {
 
 // readDataArg resolves a -d/--data-binary argument. A leading '@' reads a file.
 // When strip is true, CR and LF are removed (curl's -d behaviour).
-func readDataArg(arg string, strip bool) (string, error) {
+func readDataArg(arg string, strip bool) ([]byte, error) {
 	if strings.HasPrefix(arg, "@") {
 		path := arg[1:]
 		var data []byte
@@ -346,24 +398,28 @@ func readDataArg(arg string, strip bool) (string, error) {
 			data, err = os.ReadFile(path)
 		}
 		if err != nil {
-			return "", fmt.Errorf("could not read data file %q: %w", path, err)
+			return nil, fmt.Errorf("could not read data file %q: %w", path, err)
 		}
-		s := string(data)
 		if strip {
-			s = strings.NewReplacer("\r", "", "\n", "").Replace(s)
+			kept := data[:0]
+			for _, octet := range data {
+				if octet != '\r' && octet != '\n' {
+					kept = append(kept, octet)
+				}
+			}
+			data = kept
 		}
-		return s, nil
+		return data, nil
 	}
-	return arg, nil
+	return []byte(arg), nil
 }
 
 // readEncodedDataArg resolves a --data-hex / --data-base64 argument. A leading
 // '@' reads the encoded text from a file ('-' = stdin); otherwise the argument
-// itself is the encoded text. The decoded raw bytes are returned as a string so
-// they can flow through the normal body-assembly path. Because the value is
+// itself is the encoded text. The decoded raw bytes are returned directly. Because the value is
 // transported as ASCII hex/base64, NUL and other binary bytes survive the shell
 // (which would truncate a literal $'...\x00...' argument at the first NUL).
-func readEncodedDataArg(arg string, decode func(string) ([]byte, error)) (string, error) {
+func readEncodedDataArg(arg string, decode func(string) ([]byte, error)) ([]byte, error) {
 	enc := arg
 	if strings.HasPrefix(arg, "@") {
 		path := arg[1:]
@@ -375,15 +431,11 @@ func readEncodedDataArg(arg string, decode func(string) ([]byte, error)) (string
 			data, err = os.ReadFile(path)
 		}
 		if err != nil {
-			return "", fmt.Errorf("could not read data file %q: %w", path, err)
+			return nil, fmt.Errorf("could not read data file %q: %w", path, err)
 		}
 		enc = string(data)
 	}
-	raw, err := decode(enc)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	return decode(enc)
 }
 
 // decodeHex decodes hex text, tolerating surrounding whitespace, newlines and an
@@ -436,28 +488,25 @@ func buildMultipart(forms []string) ([]byte, string, error) {
 	for _, f := range forms {
 		name, value, found := strings.Cut(f, "=")
 		if !found {
-			return nil, "", fmt.Errorf("invalid --form value %q (expected name=value)", f)
+			return nil, "", rawerrors.NewValidationError("invalid --form value (expected name=value)")
+		}
+		if !httpguts.ValidHeaderFieldValue(name) {
+			return nil, "", rawerrors.NewValidationError("invalid control character in multipart field name")
 		}
 		switch {
 		case strings.HasPrefix(value, "@"):
-			spec := value[1:]
-			// Support optional ;type=... suffix (curl-compatible).
-			path := spec
-			ctype := ""
-			if i := strings.Index(spec, ";"); i >= 0 {
-				path = spec[:i]
-				if t, ok := parseFormTypeSuffix(spec[i:]); ok {
-					ctype = t
-				}
-			}
-			data, err := os.ReadFile(path)
+			path, ctype, err := formUploadSpec(value[1:])
 			if err != nil {
-				return nil, "", fmt.Errorf("could not read form file %q: %w", path, err)
+				return nil, "", err
+			}
+			filename := filepath.Base(path)
+			if !httpguts.ValidHeaderFieldValue(filename) {
+				return nil, "", rawerrors.NewValidationError("invalid control character in multipart filename")
 			}
 			h := make(textproto.MIMEHeader)
 			h.Set("Content-Disposition",
 				fmt.Sprintf(`form-data; name="%s"; filename="%s"`,
-					escapeFormQuotes(name), escapeFormQuotes(filepath.Base(path))))
+					formQuotes.Replace(name), formQuotes.Replace(filename)))
 			if ctype != "" {
 				h.Set("Content-Type", ctype)
 			}
@@ -465,16 +514,16 @@ func buildMultipart(forms []string) ([]byte, string, error) {
 			if err != nil {
 				return nil, "", err
 			}
-			if _, err := fw.Write(data); err != nil {
+			if err := copyFormFile(&buf, fw, path); err != nil {
 				return nil, "", err
 			}
 		case strings.HasPrefix(value, "<"):
 			path := value[1:]
-			data, err := os.ReadFile(path)
+			fw, err := w.CreateFormField(name)
 			if err != nil {
-				return nil, "", fmt.Errorf("could not read form file %q: %w", path, err)
+				return nil, "", err
 			}
-			if err := w.WriteField(name, string(data)); err != nil {
+			if err := copyFormFile(&buf, fw, path); err != nil {
 				return nil, "", err
 			}
 		default:
@@ -489,23 +538,46 @@ func buildMultipart(forms []string) ([]byte, string, error) {
 	return buf.Bytes(), w.FormDataContentType(), nil
 }
 
-// parseFormTypeSuffix extracts the MIME type from a curl -F suffix like
-// ";type=text/csv". Returns ("", false) if no type is present.
-func parseFormTypeSuffix(suffix string) (string, bool) {
-	for _, part := range strings.Split(suffix, ";") {
-		part = strings.TrimSpace(part)
-		if v, ok := strings.CutPrefix(part, "type="); ok {
-			return strings.TrimSpace(v), true
-		}
+// Copy directly into the multipart body via the part writer. Reserve space
+// for regular files and the closing boundary, limiting speculative growth
+// in case a file shrinks between Stat and Read.
+func copyFormFile(buf *bytes.Buffer, part io.Writer, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return rawerrors.NewIOError(fmt.Sprintf("reading form file %q", path), err)
 	}
-	return "", false
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+		const maxReserve = 64 << 20
+		buf.Grow(int(min(info.Size(), maxReserve)) + 128)
+	}
+	if _, err := io.Copy(part, f); err != nil {
+		return rawerrors.NewIOError(fmt.Sprintf("reading form file %q", path), err)
+	}
+	return nil
 }
 
-// escapeFormQuotes escapes characters that would break a multipart
-// Content-Disposition header, matching mime/multipart's own escaping.
-func escapeFormQuotes(s string) string {
-	return strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "", "\n", "").Replace(s)
+// A semicolon belongs to the path unless it starts the supported type option.
+func formUploadSpec(spec string) (path, contentType string, err error) {
+	for i := range spec {
+		if spec[i] != ';' {
+			continue
+		}
+		value, ok := strings.CutPrefix(strings.TrimLeft(spec[i+1:], " \t"), "type=")
+		if !ok {
+			continue
+		}
+		value = strings.Trim(value, " \t")
+		mediaType, _, parseErr := mime.ParseMediaType(value)
+		if parseErr != nil || !strings.Contains(mediaType, "/") || !httpguts.ValidHeaderFieldValue(value) {
+			return "", "", rawerrors.NewValidationError("invalid multipart content type")
+		}
+		return spec[:i], value, nil
+	}
+	return spec, "", nil
 }
+
+var formQuotes = strings.NewReplacer("\\", "\\\\", `"`, "\\\"")
 
 // headerInt finds a header in the user's -H list (case-insensitive) and parses
 // its value as an integer.
@@ -543,27 +615,55 @@ func toHTTP2View(headLines []string) []string {
 		return headLines
 	}
 	out := make([]string, 0, len(headLines)+1)
-	if fields := strings.SplitN(headLines[0], " ", 3); len(fields) >= 2 {
-		out = append(out, fields[0]+" "+fields[1]+" HTTP/2")
+	var authority string
+	if fields := strings.Fields(headLines[0]); len(fields) >= 2 {
+		target := fields[1]
+		if parsed, err := http2target.Parse(fields[0], target); err == nil {
+			authority = parsed.Authority
+			target = parsed.Path
+			if target == "" {
+				target = authority
+			}
+		}
+		out = append(out, fields[0]+" "+target+" HTTP/2")
 	} else {
 		out = append(out, headLines[0])
 	}
 
-	var authority string
 	var rest []string
+	connectionFields := make(map[string]bool)
+	for _, line := range headLines[1:] {
+		name, value, ok := splitHeader(line)
+		if ok && strings.EqualFold(name, "Connection") {
+			for _, field := range strings.Split(value, ",") {
+				connectionFields[strings.ToLower(strings.TrimSpace(field))] = true
+			}
+		}
+	}
 	for _, h := range headLines[1:] {
 		name, value, ok := splitHeader(h)
 		if !ok {
 			continue
 		}
-		switch strings.ToLower(name) {
-		case "host":
-			authority = strings.TrimSpace(value)
-		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te":
-			// Illegal in HTTP/2 — the library drops these when framing.
-		default:
-			rest = append(rest, strings.ToLower(name)+": "+value)
+		lower := strings.ToLower(name)
+		if lower == "host" {
+			if authority == "" {
+				authority = value
+			}
+			continue
 		}
+		if connectionFields[lower] {
+			continue
+		}
+		switch lower {
+		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
+			continue
+		case "te":
+			if !strings.EqualFold(value, "trailers") {
+				continue
+			}
+		}
+		rest = append(rest, lower+": "+value)
 	}
 	if authority != "" {
 		out = append(out, ":authority: "+authority)
@@ -582,15 +682,18 @@ func requestBodyBytes(req []byte) []byte {
 
 // cutHeaderLine splits a header line "Name: value" into its parts, correctly
 // handling HTTP/2 pseudo-headers such as ":authority: host" (which begin with a
-// colon). Header names never contain ": ", so the first ": " is the separator.
+// colon). Only the leading colon in a pseudo-header belongs to the name.
 func cutHeaderLine(h string) (name, value string, ok bool) {
-	if i := strings.Index(h, ": "); i > 0 {
-		return strings.TrimSpace(h[:i]), strings.TrimSpace(h[i+2:]), true
+	start := 0
+	if strings.HasPrefix(h, ":") {
+		start = 1
 	}
-	if i := strings.IndexByte(h, ':'); i > 0 {
-		return strings.TrimSpace(h[:i]), strings.TrimSpace(h[i+1:]), true
+	offset := strings.IndexByte(h[start:], ':')
+	if offset <= 0 {
+		return "", "", false
 	}
-	return "", "", false
+	pos := start + offset
+	return strings.Trim(h[:pos], " \t"), strings.Trim(h[pos+1:], " \t"), true
 }
 
 // splitHeader splits "Name: value" (or "Name:" for removal) into its parts.
@@ -600,7 +703,9 @@ func splitHeader(h string) (name, value string, ok bool) {
 		return "", "", false
 	}
 	name = strings.TrimSpace(h[:i])
-	value = strings.TrimSpace(h[i+1:])
+	// Preserve non-ASCII field bytes, including Unicode space characters.
+	// Keep the CLI's existing trimming of ASCII whitespace.
+	value = strings.Trim(h[i+1:], " \t\n\v\f\r")
 	if name == "" {
 		return "", "", false
 	}

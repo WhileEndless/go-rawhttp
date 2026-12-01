@@ -1,7 +1,10 @@
 package unit
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"os"
 	"testing"
 
 	"github.com/WhileEndless/go-rawhttp/pkg/buffer"
@@ -105,5 +108,78 @@ func TestBufferReset(t *testing.T) {
 
 	if buf.IsSpilled() {
 		t.Fatalf("expected no spill after reset")
+	}
+}
+
+func TestBufferReaderAcrossReset(t *testing.T) {
+	for _, limit := range []int64{1, 1024} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			buf := buffer.New(limit)
+			defer buf.Close()
+			if _, err := buf.Write([]byte("first")); err != nil {
+				t.Fatal(err)
+			}
+			path := buf.Path()
+			r, err := buf.Reader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if err := buf.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := buf.Write([]byte("later")); err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(r)
+			if err != nil || string(data) != "first" {
+				t.Fatalf("old reader: %q, %v", data, err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if path != "" {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("old spill file: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBufferReaderKeepsOpeningSize(t *testing.T) {
+	for _, limit := range []int64{1, 6, 64} {
+		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {
+			b := buffer.New(limit)
+			defer b.Close()
+			if _, err := b.Write([]byte("prefix")); err != nil {
+				t.Fatal(err)
+			}
+			first, err := b.Reader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer first.Close()
+			if _, err := b.Write([]byte("-suffix")); err != nil {
+				t.Fatal(err)
+			}
+			second, err := b.Reader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.Close()
+			if err := b.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				r    io.Reader
+				want string
+			}{{first, "prefix"}, {second, "prefix-suffix"}} {
+				data, err := io.ReadAll(tc.r)
+				if err != nil || string(data) != tc.want {
+					t.Errorf("got %q (%v), want %q", data, err, tc.want)
+				}
+			}
+		})
 	}
 }

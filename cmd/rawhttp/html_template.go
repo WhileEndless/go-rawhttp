@@ -59,23 +59,25 @@ button.copy:hover{border-color:var(--accent)}
 
   <div class="panel">
     <div class="phead"><h2>Request</h2><span class="btns">
-      <button class="copy" onclick="copyRaw('raw-req',this)">Copy HTTP/1.1</button>
+      {{if .Req.Raw}}<button class="copy" onclick="copyRaw('raw-req',this)">Copy HTTP/1.1</button>{{end}}
       {{if .Req.RawH2}}<button class="copy" onclick="copyRaw('raw-req-h2',this)">Copy HTTP/2</button>{{end}}
     </span></div>
     <div class="startline">{{.Req.StartLine}}</div>
     {{if .Req.Note}}<div class="note">{{.Req.Note}}</div>{{end}}
     {{template "headers" .Req.Headers}}
     {{if .Req.HasBody}}<div class="label">Body</div><pre class="code">{{.Req.Body}}</pre>{{end}}
-    <pre class="raw" id="raw-req">{{.Req.Raw}}</pre>
+    {{if .Req.Raw}}<pre class="raw" id="raw-req">{{.Req.Raw}}</pre>{{end}}
     {{if .Req.RawH2}}<pre class="raw" id="raw-req-h2">{{.Req.RawH2}}</pre>{{end}}
   </div>
 
   {{with .Resp}}
   <div class="panel">
-    <div class="phead"><h2>Response</h2><button class="copy" onclick="copyRaw('raw-resp',this)">Copy</button></div>
+    <div class="phead"><h2>Response</h2>{{if .Raw}}<button class="copy" onclick="copyRaw('raw-resp',this)">Copy</button>{{end}}</div>
+    {{range .Informational}}<div class="label">{{.StatusLine}}{{if .Incomplete}} (incomplete){{end}}</div>{{template "headers" .Headers}}{{end}}
     <div class="startline"><span class="{{.StatusClass}}">{{.StartLine}}</span></div>
     {{template "headers" .Headers}}
     {{if .HasBody}}<div class="label">Body</div><pre class="code">{{.Body}}</pre>{{end}}
+    {{if .Trailers}}<div class="label">Trailers</div>{{template "headers" .Trailers}}{{end}}
     <pre class="raw" id="raw-resp">{{.Raw}}</pre>
   </div>
   {{end}}
@@ -99,5 +101,5 @@ function copyRaw(id, btn){
 </script>
 </body>
 </html>
-{{define "headers"}}{{if .}}<table class="hdr">{{range .}}<tr><td class="k">{{.Name}}</td><td class="v">{{.Value}}</td></tr>{{end}}</table>{{end}}{{end}}
+{{define "headers"}}{{if .}}<table class="hdr">{{range .}}<tr><td class="k">{{.Name}}{{if .Encoding}} ({{.Encoding}}){{end}}</td><td class="v">{{.Value}}</td></tr>{{end}}</table>{{end}}{{end}}
 `

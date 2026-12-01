@@ -2,6 +2,58 @@
 
 This guide helps you diagnose and resolve common issues with go-rawhttp.
 
+## Diagnosing an interrupted test run
+
+Run `RAWHTTP_TEST_NODE=1 make test-record` from the repository root to include
+the Node WebSocket integration tests. The command prints a unique local
+directory under `test-results`. Each run has a UTC event log in `status.tsv`. Race detection defaults to
+enabled. On a Linux host able to execute 32-bit x86 binaries, run
+`GOOS=linux GOARCH=386 CGO_ENABLED=0 RAWHTTP_TEST_RACE=false RAWHTTP_TEST_NODE=1 make test-record`
+for a 32-bit runtime check. The environment record includes the selected
+race setting and target architecture.
+
+| Evidence | Interpretation |
+| --- | --- |
+| Stage has an `exit` row | Its command finished with the recorded exit code. |
+| Stage has a `start` row only | Its outcome is unknown. Check whether the process is still running before treating the run as interrupted. |
+| Stage has no row | There is no recorded attempt for that stage. |
+| Final `run` row has `exit` and code 0 | Both module test commands completed successfully. |
+
+For a timeout, inspect the last test output and goroutine stacks in
+`library.jsonl` or `cli.jsonl`, alongside the matching `.stderr` file.
+The recorded library run starts with HTTP/2 extended CONNECT enabled.
+For WebSocket sessions, SOCKS5 targets and HTTPS proxies, filter
+`library.jsonl` by the full subtest name to see its start, output and
+result. For example, the following selects all four cleartext/TLS and
+buffered/streaming upload deadline cases.
+
+```sh
+jq -c 'select((.Test // "") | contains("/write-deadline-stream-"))' library.jsonl
+```
+
+A panic or timeout can end a package before the active test emits a terminal
+event. Count individual tests from JSON events that carry a `Test` field.
+Check package outcomes and the module exit code as well. The CLI stage
+still runs after a library test failure. If the toolchain check fails,
+`environment.stderr` and the environment exit row record that failure.
+
+## HTTP/1 request write errors
+
+The HTTP/1 request writer advances by the byte count returned by the
+connection. A positive partial write without an error continues from the
+first unsent byte. Zero progress without an error, a negative count, or a
+count exceeding the supplied length stops the write with library category
+`io`. Use `errors.Is(err, io.ErrShortWrite)` to identify this case. An
+underlying error accompanying an invalid count is also available via
+`errors.Is`. This check applies to pipeline requests as well.
+
+With a positive write timeout, the writer sets the connection deadline
+before sending bytes and clears it on return. A setup failure prevents
+the write. A clearing failure can occur after all request bytes have been
+sent. The write error chain preserves both causes if writing and clearing
+fail together. Check the response and transaction error before deciding
+whether repeating an operation is appropriate.
+
 ## Common Issues
 
 ### 1. Connection Issues
@@ -144,7 +196,7 @@ Error: [connection] failed to send settings: server sent GOAWAY during handshake
 **Solutions:**
 ```go
 // Use production-ready HTTP/2 settings
-opts.HTTP2Settings = &rawhttp.HTTP2Settings{
+opts.HTTP2Settings = &rawhttp.HTTP2TransportSettings{
     EnableServerPush:     false,    // Recommended for security
     EnableCompression:    true,     // Enable HPACK compression
     InitialWindowSize:    4194304,  // 4MB - production optimized
@@ -307,7 +359,7 @@ if resp.Timings.TCP > 10*time.Second {
 // Note: Sequential requests create new connections
 
 // Optimize window sizes for better throughput
-opts.HTTP2Settings = &rawhttp.HTTP2Settings{
+opts.HTTP2Settings = &rawhttp.HTTP2TransportSettings{
     InitialWindowSize:    4194304,  // 4MB - good for high bandwidth
     MaxFrameSize:         16384,    // 16KB - RFC compliant
     MaxHeaderListSize:    10485760, // 10MB - handles large headers
@@ -467,3 +519,6 @@ func TestHTTPRequest(t *testing.T) {
 3. Search for similar issues in the repository
 4. Create a minimal reproduction case
 5. Include relevant debug output when reporting issues
+The CLI returns exit code 3 before dialing if the target hostname is empty or
+the explicit decimal port is outside 1–65535. Omitting the port uses the
+scheme default on both 32-bit and 64-bit builds.

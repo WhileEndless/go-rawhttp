@@ -9,48 +9,31 @@ import (
 
 func TestTimer(t *testing.T) {
 	timer := timing.NewTimer()
+	checkPhase := func(name string, start, end func(), duration time.Duration, read func(timing.Metrics) time.Duration) {
+		t.Helper()
+		beforeStart := time.Now()
+		start()
+		afterStart := time.Now()
+		time.Sleep(duration)
+		beforeEnd := time.Now()
+		end()
+		afterEnd := time.Now()
 
-	// Simulate DNS resolution
-	timer.StartDNS()
-	time.Sleep(10 * time.Millisecond)
-	timer.EndDNS()
+		got := read(timer.GetMetrics())
+		minimum, maximum := beforeEnd.Sub(afterStart), afterEnd.Sub(beforeStart)
+		if got < minimum || got > maximum {
+			t.Errorf("%s timing = %v, want [%v, %v]", name, got, minimum, maximum)
+		}
+	}
 
-	// Simulate TCP connection
-	timer.StartTCP()
-	time.Sleep(20 * time.Millisecond)
-	timer.EndTCP()
-
-	// Simulate TLS handshake
-	timer.StartTLS()
-	time.Sleep(30 * time.Millisecond)
-	timer.EndTLS()
-
-	// Simulate TTFB
-	timer.StartTTFB()
-	time.Sleep(40 * time.Millisecond)
-	timer.EndTTFB()
+	checkPhase("DNS", timer.StartDNS, timer.EndDNS, 10*time.Millisecond, func(m timing.Metrics) time.Duration { return m.DNS })
+	checkPhase("TCP", timer.StartTCP, timer.EndTCP, 20*time.Millisecond, func(m timing.Metrics) time.Duration { return m.TCP })
+	checkPhase("TLS", timer.StartTLS, timer.EndTLS, 30*time.Millisecond, func(m timing.Metrics) time.Duration { return m.TLS })
+	checkPhase("TTFB", timer.StartTTFB, timer.EndTTFB, 40*time.Millisecond, func(m timing.Metrics) time.Duration { return m.TTFB })
 
 	metrics := timer.GetMetrics()
-
-	// Check that timings are reasonable (allowing for some variance)
-	if metrics.DNS < 5*time.Millisecond || metrics.DNS > 20*time.Millisecond {
-		t.Errorf("unexpected DNS timing: %v", metrics.DNS)
-	}
-
-	if metrics.TCP < 15*time.Millisecond || metrics.TCP > 30*time.Millisecond {
-		t.Errorf("unexpected TCP timing: %v", metrics.TCP)
-	}
-
-	if metrics.TLS < 25*time.Millisecond || metrics.TLS > 40*time.Millisecond {
-		t.Errorf("unexpected TLS timing: %v", metrics.TLS)
-	}
-
-	if metrics.TTFB < 35*time.Millisecond || metrics.TTFB > 50*time.Millisecond {
-		t.Errorf("unexpected TTFB timing: %v", metrics.TTFB)
-	}
-
-	if metrics.Total <= 0 {
-		t.Error("total timing should be positive")
+	if metrics.Total < metrics.DNS+metrics.TCP+metrics.TLS+metrics.TTFB {
+		t.Errorf("total timing should cover the measured phases: %v", metrics)
 	}
 }
 

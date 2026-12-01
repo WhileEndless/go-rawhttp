@@ -1,14 +1,14 @@
 # go-rawhttp
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](https://github.com/WhileEndless/go-rawhttp)
-[![Go](https://img.shields.io/badge/go-1.19+-00ADD8.svg)](https://golang.org/)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/WhileEndless/go-rawhttp/releases/tag/v1.1.0)
+[![Go](https://img.shields.io/badge/go-1.24+-00ADD8.svg)](https://golang.org/)
 
 A high-performance, modular HTTP client library for Go that provides raw socket-based HTTP communication with support for both HTTP/1.1 and HTTP/2 protocols, offering comprehensive features and fine-grained control.
 
 ## Features
 
 ### 🚀 Protocol Support
-✅ **HTTP/1.1 & HTTP/2 Support** - Full support for both protocols with seamless switching  
+✅ **HTTP/1.1 & HTTP/2 Support** - Stored and streamed responses over both protocols
 ✅ **Raw Request Editing** - Write requests in familiar HTTP/1.1 format, even for HTTP/2  
 ✅ **H2C Support** - HTTP/2 over cleartext connections with upgrade mechanism  
 ✅ **ALPN Negotiation** - Automatic HTTP/2 detection via ALPN in TLS handshake  
@@ -18,11 +18,10 @@ A high-performance, modular HTTP client library for Go that provides raw socket-
 ✅ **HPACK Compression** - Header compression with dynamic table management  
 ✅ **Flow Control** - RFC 7540 compliant window updates and flow management  
   
-✅ **Server Push** - HTTP/2 server push support (configurable)  
 ✅ **Priority Handling** - Stream priority and dependency management  
 
 ### 🛡️ Production Ready
-✅ **Memory Efficient** - No memory leaks, automatic cleanup, disk spilling for large responses
+✅ **Memory Efficient** - Configurable disk spilling and explicit response cleanup
 ✅ **Connection Management** - Proper resource cleanup, health monitoring, idle timeouts
 ✅ **Connection Pooling** - Keep-Alive support with automatic connection reuse and observability
 ✅ **Proxy Support** - HTTP, HTTPS, SOCKS4, and SOCKS5 upstream proxy support for both HTTP/1.1 and HTTP/2 with authentication and advanced features
@@ -37,13 +36,22 @@ A high-performance, modular HTTP client library for Go that provides raw socket-
 ✅ **Structured Error Handling** - Rich error types with context information  
 ✅ **Modular Architecture** - Clean separation between protocols and components  
 ✅ **Comprehensive Testing** - Unit, integration, and production readiness tests  
-✅ **Minimal Dependencies** - Uses only Go standard library and golang.org/x/net/http2  
+✅ **Minimal Dependencies** - Uses Go networking packages, golang.org/x/net and Gorilla WebSocket
+
+Use `Sender.DialWebSocket` for HTTP/1 Upgrade and `Sender.DialHTTP2WebSocket`
+for HTTP/2 extended CONNECT. [WebSocket API](docs/API.md#websocket-over-http11)
+
+See the [HTTP/1 API and pipeline example](docs/API.md#http11-pipelining) for ordered requests, raw response streams and partial response handling.
 
 ## Installation
 
 ```bash
 go get github.com/WhileEndless/go-rawhttp
 ```
+
+Use `go get github.com/WhileEndless/go-rawhttp@v1.1.0` to pin this release.
+See the [changelog](CHANGELOG.md#110---2026-12-01) and
+[upgrade notes](docs/MIGRATION.md#from-v100-to-v110).
 
 ## Quick Start
 
@@ -91,7 +99,11 @@ dependencies stay out of the library). See
 
 ### Install (no root required, macOS + Linux)
 
+Check out the release tag before building from source.
+
 ```sh
+git clone --branch v1.1.0 https://github.com/WhileEndless/go-rawhttp.git
+cd go-rawhttp
 make build                 # compile ./rawhttp
 make install               # install to ~/.local/bin (override with BINDIR=...)
 ```
@@ -179,7 +191,7 @@ type Options struct {
     // TLS Configuration
     SNI          string        // Optional: custom SNI hostname (overrides Host for TLS handshake)
     DisableSNI   bool          // Disable SNI extension completely
-    InsecureTLS  bool          // Skip TLS certificate verification (works with custom TLSConfig in v1.1.5+)
+    InsecureTLS  bool          // Skip TLS certificate verification
     TLSConfig    *tls.Config   // Custom TLS configuration (full control over TLS settings)
 
     ConnTimeout  time.Duration // Connection timeout (default: 10s)
@@ -191,19 +203,19 @@ type Options struct {
     // Protocol selection
     Protocol     string        // "http/1.1" or "http/2" (auto-detected if not set)
 
-    // HTTP/2 specific options (v1.1.5+ supports full TLS configuration)
-    HTTP2Settings *HTTP2Settings
+    // HTTP/2 specific options
+    HTTP2Settings *HTTP2TransportSettings
 
     // Connection pooling and reuse
     ReuseConnection bool        // Enable Keep-Alive and connection pooling
 
     // Upstream proxy support
-    Proxy *ProxyConfig          // Upstream proxy configuration (replaces ProxyURL in v2.0.0)
+    Proxy *ProxyConfig          // Upstream proxy configuration
 
     // Custom TLS configuration
     CustomCACerts  [][]byte     // Custom root CA certificates in PEM format
 
-    // Client certificate for mutual TLS (mTLS authentication) - v1.2.0+
+    // Client certificate for mutual TLS (mTLS authentication)
     // Option 1: Provide PEM-encoded certificate and key directly
     ClientCertPEM  []byte       // Client certificate in PEM format
     ClientKeyPEM   []byte       // Client private key in PEM format (unencrypted)
@@ -212,18 +224,17 @@ type Options struct {
     ClientCertFile string       // Path to client certificate file (.crt, .pem)
     ClientKeyFile  string       // Path to client private key file (.key, .pem)
 
-    // SSL/TLS Protocol Version Control - v1.2.0+
+    // TLS protocol version control
     MinTLSVersion    uint16                   // Minimum SSL/TLS version (e.g., tls.VersionTLS12)
     MaxTLSVersion    uint16                   // Maximum SSL/TLS version (e.g., tls.VersionTLS13)
     TLSRenegotiation tls.RenegotiationSupport // TLS renegotiation (default: RenegotiateNever)
     CipherSuites     []uint16                 // Allowed cipher suites (default: Go secure defaults)
 }
 
-type HTTP2Settings struct {
+type HTTP2TransportSettings struct {
     // Connection and Protocol Settings
-    EnableServerPush     bool   // Enable HTTP/2 server push (default: false - recommended for security)
+    EnableServerPush     bool   // Advertise SETTINGS_ENABLE_PUSH (default false); pushed responses are not delivered
     EnableCompression    bool   // Enable HPACK header compression (default: true)
-    EnableMultiplexing   bool   // Enable HTTP/2 stream multiplexing (default: false)
 
     // Performance and Resource Limits
     MaxConcurrentStreams uint32 // Max concurrent streams per connection (default: 100)
@@ -240,9 +251,7 @@ type HTTP2Settings struct {
         LogData     bool // Log DATA frames (default: false)
     }
 
-    // Deprecated: Use Debug.LogFrames instead
-    ShowFrameDetails     bool   // Log detailed frame information (deprecated)
-    TraceFrames          bool   // Trace all HTTP/2 frames (deprecated)
+
 }
 
 type ProxyConfig struct {
@@ -415,7 +424,7 @@ opts := rawhttp.Options{
     Protocol: "http/2",
     ConnTimeout:  15 * time.Second,
     ReadTimeout:  30 * time.Second,
-    HTTP2Settings: &rawhttp.HTTP2Settings{
+    HTTP2Settings: &rawhttp.HTTP2TransportSettings{
         MaxConcurrentStreams: 100,
         InitialWindowSize:    4194304,  // 4MB - Production optimized
         EnableServerPush:     false,     // Disabled for better control
@@ -467,25 +476,13 @@ opts := rawhttp.Options{
     Host:     "example.com",
     Port:     443,
     Protocol: "http/2",
-    HTTP2Settings: &rawhttp.HTTP2Settings{
-        MaxConcurrentStreams: 100,
-        InitialWindowSize:    4194304,
-        // Enable debug logging (production safe - zero overhead when disabled)
-        Debug: struct {
-            LogFrames   bool
-            LogSettings bool
-            LogHeaders  bool
-            LogData     bool
-        }{
-            LogFrames:   true,  // Log all HTTP/2 frames
-            LogSettings: true,  // Log SETTINGS frames
-            LogHeaders:  false, // Don't log HEADERS frames
-            LogData:     false, // Don't log DATA frames
-        },
-    },
+    HTTP2Settings: rawhttp.DefaultHTTP2TransportSettings(),
 }
 
+opts.HTTP2Settings.Debug.LogFrames = true
+opts.HTTP2Settings.Debug.LogSettings = true
 resp, err := sender.Do(ctx, request, opts)
+
 // Debug output will be logged to stderr during execution
 ```
 
@@ -593,9 +590,18 @@ for host, hostStats := range stats.HostStats {
 
 ### Upstream Proxy Support
 
-⚠️ **BREAKING CHANGE**: `ProxyURL` field has been removed in v2.0.0. Use `Proxy` with `ParseProxyURL()` helper.
+Set `Options.Proxy` to the parsed configuration. For a proxy URL supplied by a user or configuration file, check the error before sending a request.
 
-See [MIGRATION_V2.md](docs/MIGRATION_V2.md) for full migration guide.
+```go
+proxy, err := rawhttp.ParseProxyURLChecked(proxyURL)
+if err != nil {
+    return err
+}
+opts.Proxy = proxy
+```
+
+
+See the [proxy options reference](docs/API.md) for authentication, DNS and TLS settings.
 
 #### Simple Proxy Usage (ParseProxyURL)
 ```go
@@ -658,7 +664,7 @@ opts := rawhttp.Options{
         Username: "employee",
         Password: "secret",
 
-        // NEW: Advanced features in v2.0.0
+        // Advanced proxy settings
         ConnTimeout: 5 * time.Second,           // Proxy-specific timeout
         ProxyHeaders: map[string]string{        // Custom headers
             "X-Employee-ID": "12345",
@@ -874,7 +880,6 @@ if resp.ConnectedIP != expectedIP {
 
 #### InsecureTLS with Custom TLS Config
 ```go
-// v1.1.5 Fix: InsecureTLS now works WITH custom TLSConfig
 opts := rawhttp.Options{
     Scheme:      "https",
     Host:        "self-signed.example.com",
@@ -897,7 +902,6 @@ resp, err := sender.Do(ctx, request, opts)
 
 #### HTTP/2 with TLS Configuration
 ```go
-// v1.1.5 Fix: HTTP/2 now supports InsecureTLS and custom TLSConfig
 opts := rawhttp.Options{
     Scheme:      "https",
     Host:        "example.com",
@@ -983,7 +987,6 @@ opts := rawhttp.Options{
 }
 
 resp, err := sender.Do(ctx, request, opts)
-// ✅ v1.1.5: InsecureTLS works with custom TLS config
 ```
 
 #### HTTP/2 MITM with SNI
@@ -1003,17 +1006,16 @@ opts := rawhttp.Options{
 }
 
 resp, err := sender.Do(ctx, request, opts)
-// ✅ v1.1.5: HTTP/2 + TLS config + SNI all working together
 ```
 
 ### Complete Examples
 
 See the `examples/` directory for complete working examples:
 
-- **`proxy_comprehensive.go`** - Comprehensive proxy examples for v2.0.0 (HTTP, HTTPS, SOCKS4, SOCKS5)
+- **`proxy_comprehensive.go`** - HTTP, HTTPS, SOCKS4 and SOCKS5 proxy examples
 - **`tls_custom_config.go`** - TLS configuration with InsecureTLS and custom TLSConfig
 - **`sni_configuration.go`** - SNI configuration examples (custom SNI, disable SNI, priority order)
-- **`proxy_mitm.go`** - Proxy MITM scenarios showcasing v1.1.5 bug fixes
+- **`proxy_mitm.go`** - TLS configuration examples for an intercepting proxy
 - **`mtls_client_cert_example.go`** - Client certificates for mutual TLS (mTLS) authentication
 - **`http2_basic.go`** - Basic HTTP/2 usage examples
 - **`http2_advanced.go`** - Advanced HTTP/2 features
@@ -1080,29 +1082,30 @@ The library automatically handles protocol differences while maintaining the sam
 
 ## Performance
 
-### 🏆 Benchmark Results
-- **50 Concurrent Requests**: 100% success rate, 20+ req/sec throughput
-- **Memory Efficiency**: No memory leaks detected, negative growth after cleanup  
-- **Universal Compatibility**: 100% success rate with major HTTP/2 servers (Google, Cloudflare, GitHub, etc.)
-- **Production Stability**: Sustained performance over extended periods
+The opt-in Linux resource test issues 1,280 local TLS requests per protocol,
+using eight workers and 128 KiB binary bodies with a 1 KiB spill threshold.
+It verifies each digest, checks the temporary directory after each wave,
+and samples file descriptors, goroutines and Go heap after garbage collection.
+The WebSocket workload runs 320 binary echo sessions per protocol over TLS
+and takes an additional HTTP/2 heap sample six seconds after shutdown.
 
-### ⚡ Technical Performance  
-- **Zero Allocations** for small requests (< 4MB)
-- **Memory Efficient** with automatic disk spilling for large responses
-- **Low Latency** with direct socket communication
-- **Flow Control Compliant** - Proper HTTP/2 window management prevents bottlenecks
-- **Resource Cleanup** - Guaranteed cleanup of connections, file descriptors, and memory
-- **Thread Safe Operations** - Concurrent request handling without race conditions
-- **Detailed Metrics** for comprehensive performance analysis
+```sh
+RAWHTTP_TEST_RESOURCES=1 GODEBUG=http2xconnect=1 go test -race -v . -run '^Test(StoredResponse|WebSocket)Resources$' -count=1
+```
 
-## Limitations
+## Library behavior
 
-- **No Redirect Following** - Manual redirect handling required
-- **No Cookie Management** - Manual cookie handling required
-- **WebSocket Support** - Not currently supported
+- Applications using `Sender.Do` handle redirects and cookie persistence.
+  `resp.HeaderValues("Set-Cookie")` returns every final cookie field in order.
+- HTTP/2 server push defaults to disabled. The managed client does not deliver
+  promised responses to the application.
+- The HTTP/1 pipeline validates requests and may reserialize some accepted
+  request forms. Set `PipelineConfig.RequireExactRequest` in Go or pass
+  `--reject-raw-normalization` in CLI pipeline mode to reject those entries. [Pipeline input and ownership](docs/API.md#http11-pipelining)
 
 ## Documentation
 
+- **[Release notes](CHANGELOG.md)**
 - **[API Reference](docs/API.md)** - Complete API documentation
 - **[CLI Reference](cmd/rawhttp/README.md)** - The `rawhttp` command-line tool (curl-compatible, beautify/color, download manager)
 - **[Troubleshooting Guide](docs/TROUBLESHOOTING.md)** - Common issues and solutions
@@ -1129,10 +1132,10 @@ go test -v ./...
 # Run with race detection
 go test -race ./...
 
-# Test examples
+# Run self-contained examples against local servers
 go run examples/basic.go
 go run examples/https_post.go
-go run examples/advanced_usage.go
+go run examples/http1_pipeline.go
 ```
 
 ## Project Structure
@@ -1159,7 +1162,6 @@ github.com/WhileEndless/go-rawhttp/
 ## Roadmap
 
 ### Planned Features
-- **WebSocket Support** - WebSocket protocol support
 - **Advanced HTTP/2 Features** - Server push optimization and priority handling
 - **Custom DNS Resolvers** - Support for custom DNS resolution strategies
 - **Advanced Metrics** - Extended timing and performance metrics

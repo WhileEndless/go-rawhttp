@@ -1,9 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
-	"io"
 	"os"
 	"strings"
 	"time"
@@ -25,17 +25,18 @@ type htmlData struct {
 }
 
 type htmlMsg struct {
-	StartLine   string
-	Note        string // optional clarification under the start line
-	StatusClass string // "ok"/"redir"/"err" for the response status line
-	Headers     []htmlHeader
-	Body        template.HTML
-	HasBody     bool
-	Raw         string // raw copy text (HTTP/1.1 form for the request)
-	RawH2       string // request only: the HTTP/2 form, when h2 was negotiated
+	StartLine     string
+	Note          string // optional clarification under the start line
+	StatusClass   string // "ok"/"redir"/"err" for the response status line
+	Headers       []txHeader
+	Informational []txInformational
+	Trailers      []txHeader
+	Body          template.HTML
+	HasBody       bool
+	Raw           string // raw copy text (HTTP/1.1 form for the request)
+	RawH2         string // request only: the HTTP/2 form, when h2 was negotiated
 }
 
-type htmlHeader struct{ Name, Value string }
 type kv struct{ K, V string }
 
 // emitHTMLReport builds a styled, syntax-highlighted HTML report and writes it to
@@ -51,18 +52,16 @@ func emitHTMLReport(cfg *Config, res *result, reqErr error) int {
 		style = render.StyleForTheme(cfg.Theme)
 	}
 
+	code := transactionExitCode(cfg, res, reqErr)
 	data := &htmlData{
 		Tool:      "rawhttp",
 		Version:   appVersion(),
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 		URL:       cfg.URL,
 		Light:     light,
-		Success:   reqErr == nil,
+		Success:   code == exitOK,
 	}
-	negProto := ""
-	if res != nil && res.resp != nil {
-		negProto = res.resp.HTTPVersion
-	}
+	negProto := reportProtocol(res, reqErr)
 	if res != nil {
 		data.Redirects = res.numRedirects
 		if res.finalURL != nil {
@@ -72,39 +71,33 @@ func emitHTMLReport(cfg *Config, res *result, reqErr error) int {
 		// the display and the Copy button both show the real h2 form.
 		data.Req = buildHTMLRequest(res, max, style, negProto)
 		if strings.Contains(negProto, "2") {
-			data.Req.Note = "Shown as the HTTP/2 request sent on the wire (HTTP/2 line, lowercase headers, Host → :authority). rawhttp constructs requests in HTTP/1.1 form internally."
+			data.Req.Note = "Shown in HTTP/2 form with lowercase headers and :authority."
 		}
 	}
 	if reqErr != nil {
-		data.Error = describeError(reqErr)
+		data.Error = reqErr.Error()
+	} else if code == exitHTTPError {
+		data.Error = fmt.Sprintf("HTTP status %d (--fail)", res.resp.StatusCode)
 	}
 	if res != nil && res.resp != nil {
-		m := buildHTMLResponse(res.resp, max, style)
+		m := buildHTMLResponse(res.resp, max, style, cfg.compressEnabled())
 		data.Resp = &m
 		data.Stats = htmlStats(res.resp)
 	}
 
 	f, err := os.Create(cfg.HTMLOut)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "rawhttp: %v\n", err)
-		return exitGenericError
+		return reportOutputFailure(res, code, reqErr, err)
 	}
-	defer f.Close()
-	if err := htmlTemplate.Execute(f, data); err != nil {
-		fmt.Fprintf(os.Stderr, "rawhttp: could not write HTML report: %v\n", err)
-		return exitGenericError
+	writeErr := htmlTemplate.Execute(f, data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return reportOutputFailure(res, code, reqErr, fmt.Errorf("could not write HTML report: %w", err))
 	}
 	if !cfg.Silent {
 		fmt.Fprintf(os.Stderr, "rawhttp: wrote HTML report to %s\n", cfg.HTMLOut)
 	}
 
-	if reqErr != nil {
-		return classifyError(reqErr)
-	}
-	if cfg.Fail && res.resp != nil && res.resp.StatusCode >= 400 {
-		return exitHTTPError
-	}
-	return exitOK
+	return code
 }
 
 func buildHTMLRequest(res *result, max int64, style, proto string) htmlMsg {
@@ -112,16 +105,13 @@ func buildHTMLRequest(res *result, max int64, style, proto string) htmlMsg {
 	m := htmlMsg{}
 	if len(view) > 0 {
 		m.StartLine = view[0]
-		for _, h := range view[1:] {
-			if n, v, ok := cutHeaderLine(h); ok {
-				m.Headers = append(m.Headers, htmlHeader{n, v})
-			}
-		}
+		m.Headers = parseHeaderLines(view[1:])
 	}
 	ct := headerValue(view, "Content-Type")
 	m.Body, m.HasBody = bodyToHTML(res.reqBody, ct, style, max)
-	// Copy buttons: always the HTTP/1.1 form (universally replayable); plus the
-	// HTTP/2 form when the wire negotiated h2, so the user can take either.
+	if int64(len(res.reqBody)) > max || !isReportText(res.reqBody) || hasEncodedHeader(m.Headers) {
+		return m
+	}
 	m.Raw = strings.Join(res.reqHead, "\r\n") + "\r\n\r\n" + string(res.reqBody)
 	if strings.Contains(proto, "2") {
 		m.RawH2 = strings.Join(toHTTP2View(res.reqHead), "\r\n") + "\r\n\r\n" + string(res.reqBody)
@@ -129,20 +119,42 @@ func buildHTMLRequest(res *result, max int64, style, proto string) htmlMsg {
 	return m
 }
 
-func buildHTMLResponse(resp *rawhttp.Response, max int64, style string) htmlMsg {
+func buildHTMLResponse(resp *rawhttp.Response, max int64, style string, decode bool) htmlMsg {
 	m := htmlMsg{StartLine: resp.StatusLine, StatusClass: statusClass(resp.StatusCode)}
-	for _, h := range flattenHeaders(resp.Headers) {
-		m.Headers = append(m.Headers, htmlHeader{h.Name, h.Value})
-	}
+	m.Headers = flattenHeaders(resp.Headers)
+	m.Informational = reportInformational(resp)
+	m.Trailers = flattenHeaders(resp.Trailers)
 	ct := firstHeader(resp.Headers, "Content-Type")
-	body := readBounded(resp.Body, resp.BodyBytes, max)
-	body = render.Decompress(body, firstHeader(resp.Headers, "Content-Encoding"), max)
+	encoding := strings.TrimSpace(contentEncoding(resp.Headers))
+	if resp.BodyBytes > 0 && encoding != "" && !strings.EqualFold(encoding, "identity") && (!decode || resp.Incomplete) {
+		m.Body = template.HTML(fmt.Sprintf("[%d encoded bytes]", resp.BodyBytes))
+		m.HasBody = true
+		return m
+	}
+	body, note := reportBodyBytes(resp, max, decode)
+	if note != "" {
+		m.Body = template.HTML(template.HTMLEscapeString("[" + note + "]"))
+		m.HasBody = true
+		return m
+	}
 	m.Body, m.HasBody = bodyToHTML(body, ct, style, max)
 	// Copy text = head + DECOMPRESSED, UTF-8 body, so the copy button never yields
 	// gzipped bytes and the HTML document stays valid UTF-8 (resp.Raw holds the
 	// still-compressed body, which we deliberately avoid).
-	m.Raw = strings.Join(extractHeadLines(resp), "\r\n") + "\r\n\r\n" + string(render.DecodeCharset(body, ct))
+	decoded := render.DecodeCharset(body, ct)
+	if !hasEncodedHeader(m.Headers) && isReportText(decoded) {
+		m.Raw = strings.Join(extractHeadLines(resp), "\r\n") + "\r\n\r\n" + string(decoded)
+	}
 	return m
+}
+
+func hasEncodedHeader(headers []txHeader) bool {
+	for _, h := range headers {
+		if h.Encoding != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // bodyToHTML beautifies and syntax-highlights a body to inline-styled HTML, or
@@ -220,17 +232,4 @@ func headerValue(headLines []string, name string) string {
 		}
 	}
 	return ""
-}
-
-func readBounded(buf *rawhttp.Buffer, size, max int64) []byte {
-	if buf == nil || size == 0 || size > max {
-		return nil
-	}
-	r, err := buf.Reader()
-	if err != nil {
-		return nil
-	}
-	defer r.Close()
-	data, _ := io.ReadAll(io.LimitReader(r, max))
-	return data
 }

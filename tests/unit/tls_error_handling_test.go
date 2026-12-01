@@ -3,8 +3,12 @@ package unit
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -204,101 +208,70 @@ func TestContextCancellationDuringTLS(t *testing.T) {
 	t.Log("Context cancellation test completed without panic")
 }
 
-// TestInvalidTLSCertificate tests connection to server with invalid certificate
 func TestInvalidTLSCertificate(t *testing.T) {
-	t.Skip("Skipping - requires external test server like badssl.com")
-
-	// This test would connect to a server with invalid cert
-	// We skip it as it requires network access
-	// But the code should handle it gracefully with InsecureTLS=false
+	srv := httptest.NewUnstartedServer(nil)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	addr := srv.Listener.Addr().(*net.TCPAddr)
+	for _, proto := range []string{"http/1.1", "http/2"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", proto, stream), func(t *testing.T) {
+				opts := rawhttp.DefaultOptions("https", addr.IP.String(), addr.Port)
+				opts.Protocol = proto
+				opts.TLSConfig = &tls.Config{RootCAs: x509.NewCertPool()}
+				sender := rawhttp.NewSender()
+				defer sender.Close()
+				var err error
+				if stream {
+					req, e := http.NewRequest("GET", srv.URL, nil)
+					if e != nil {
+						t.Fatal(e)
+					}
+					resp, e := sender.DoStream(req, opts)
+					if resp != nil {
+						defer resp.Body.Close()
+					}
+					err = e
+				} else {
+					resp, e := sender.Do(context.Background(), []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), opts)
+					if resp != nil {
+						defer resp.Close()
+					}
+					err = e
+				}
+				var unknown x509.UnknownAuthorityError
+				var detail *rawhttp.Error
+				if !errors.As(err, &unknown) || rawhttp.GetErrorType(err) != "tls" || !errors.As(err, &detail) || detail.Op != "handshake" || detail.Host != addr.IP.String() || detail.Port != addr.Port {
+					t.Fatalf("expected TLS handshake and certificate cause for %v, got %v", addr, err)
+				}
+			})
+		}
+	}
 }
 
-// TestHTTPToHTTPSRedirect tests HTTP to HTTPS redirect scenario
-func TestHTTPToHTTPSRedirect(t *testing.T) {
-	t.Skip("Skipping - test certificate issue, not critical for nil pointer bug verification")
-
-	// Start HTTPS server
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Failed to create listener: %v", err)
-	}
-	defer ln.Close()
-
-	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
-	port := 0
-	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
-		t.Fatalf("Failed to parse port: %v", err)
-	}
-
-	// Create self-signed cert for testing
-	cert, err := tls.X509KeyPair([]byte(testCert), []byte(testKey))
-	if err != nil {
-		t.Fatalf("Failed to create certificate: %v", err)
-	}
-
-	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-	}
-
-	// Handle incoming connections with TLS
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-
-			tlsConn := tls.Server(conn, tlsConfig)
-			go func() {
-				defer tlsConn.Close()
-
-				// Complete TLS handshake
-				if err := tlsConn.Handshake(); err != nil {
-					return
-				}
-
-				// Read request
-				buf := make([]byte, 1024)
-				_, _ = tlsConn.Read(buf)
-
-				// Send simple response
-				response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-				tlsConn.Write([]byte(response))
-			}()
-		}
-	}()
-
-	// Try to connect with HTTP (wrong scheme) to HTTPS server
-	opts := rawhttp.Options{
-		Scheme:      "http", // Wrong: server is HTTPS
-		Host:        "127.0.0.1",
-		Port:        port,
-		ConnTimeout: 2 * time.Second,
-		ReadTimeout: 2 * time.Second,
-	}
-
+func TestPlainHTTPToHTTPSListener(t *testing.T) {
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	addr := srv.Listener.Addr().(*net.TCPAddr)
+	opts := rawhttp.DefaultOptions("http", addr.IP.String(), addr.Port)
 	sender := rawhttp.NewSender()
-	rawRequest := []byte("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-
-	// This might fail or succeed depending on how server responds
-	resp, err := sender.Do(context.Background(), rawRequest, opts)
-
+	defer sender.Close()
+	resp, err := sender.Do(context.Background(), []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), opts)
 	if err != nil {
-		t.Logf("Received error (expected): %v", err)
-	} else if resp != nil {
-		defer resp.Body.Close()
-		defer resp.Raw.Close()
-		t.Log("Connection succeeded (server might have accepted plain HTTP)")
+		t.Fatal(err)
 	}
-
-	t.Log("HTTP to HTTPS test completed without panic")
+	defer resp.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("expected Go HTTPS listener to reject plaintext with 400, got %d", resp.StatusCode)
+	}
 }
 
 // Helper function
 func containsSubstr(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) &&
 		(s[:len(substr)] == substr || s[len(s)-len(substr):] == substr ||
-		 findSubstringHelper(s, substr)))
+			findSubstringHelper(s, substr)))
 }
 
 func findSubstringHelper(s, substr string) bool {
@@ -309,33 +282,3 @@ func findSubstringHelper(s, substr string) bool {
 	}
 	return false
 }
-
-// Test certificate (self-signed, for testing only)
-var testCert = `-----BEGIN CERTIFICATE-----
-MIICEzCCAXygAwIBAgIQMIMChMLGrR+QvmQvpwAU6zANBgkqhkiG9w0BAQsFADAS
-MRAwDgYDVQQKEwdBY21lIENvMCAXDTcwMDEwMTAwMDAwMFoYDzIwODQwMTI5MTYw
-MDAwWjASMRAwDgYDVQQKEwdBY21lIENvMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCB
-iQKBgQDuLnQAI3mDgey3VBzWnB2L39JUU4txjeVE6myuDqkM/uGlfjb9SjY1bIw4
-iA5sBBZzHi3z0h1YV8QPuxEbi4nW91IJm2gsvvZhIrCHS3l6afab4pZBl2+XsDul
-rKBxKKtD1rGxlG4LjncdabFn9gvLZad2bSysqz/qTAUStTvqJQIDAQABo2gwZjAO
-BgNVHQ8BAf8EBAMCAqQwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDwYDVR0TAQH/BAUw
-AwEB/zAuBgNVHREEJzAlgglsb2NhbGhvc3SHBMCoAAGHEP6AAAAAAAAAAAAAAAA
-AAAEWAANMA0GCSqGSIb3DQEBCwUAA4GBAAAzc11s4C3K3DWtMiAHwE4M1z6Gv7z
-LcwKfZeGOI0tX1kPVOq2lLOBhf0mRnOIuZkqDJXGkHMTzQ5vXBMQGZ3cD6KY2S
-7R3L3hMBXfMHbKHlNQBqOQqkIJkLdJPNzGf3xVAcX2vS4lqHPmGCLOvjWFEDHa
-+AwJNg7ZjfU0Lg==
------END CERTIFICATE-----`
-
-var testKey = `-----BEGIN PRIVATE KEY-----
-MIICdQIBADANBgkqhkiG9w0BAQEFAASCAl8wggJbAgEAAoGBAO4udAAjeYOB7LdU
-HNacHYvf0lRTi3GN5UTqbK4OqQz+4aV+Nv1KNjVsjDiIDmwEFnMeLfPSHVhXxA+7
-ERuLidb3UgmbaC+99mEisIdLeXpp9pvilkGXb5ewO6WsoHEoq0PWsbGUbguOdx1p
-sWf2C8tlp3ZtLKyrP+pMBRK1O+olAgMBAAECgYAGKpxGcFCGCRvYJIDv0EQWsPH
-c2h5c+PavF4jLQGzDJr2P7c0Kj0OP9YLXCq7+K4qEf6pOxF3KJiYj3KHd2+HqBm
-DrWwRi1CXTLLdSL6FGv7tK7SzKwACWXfp/Lw3vYp1jqPLRhSwJKjr+GH5h1NEqJy
-MqpIUzRq0hqm1SQQJBAPhj8DuF9LiR1K8k3v9K2wCEwTrH8ZqfJaKsQGQhHqYSf
-7RtdPRhLqYjH0Hh2F6C7hZV6xUDqKJmJBcBYbsCQQD1dZcKlCYl3c6hLlbGqH9j
-Y8xhJLfNpHZGKmEqbqKaA6eN5NJWDdyqMQcLQUCbFCwGmVJLXJLqYvNqy5wJAkAu
-jUXWC+vJLCTNKpnqfKjLf0LJZ5qBHLCDKQJBAJ7bvPHY7bqhH0hqMQNQP6z0j8t1
-n8sQJJXRdhHVELSwCQQCO8b3qMqCdS7SNpE3V1pQhB5+aVGnTNQqJ2MA==
------END PRIVATE KEY-----`

@@ -57,10 +57,16 @@ vet:
 	$(GO) vet ./pkg/...
 	cd $(CLI_DIR) && $(GO) vet .
 
-## test: run library tests
+## test: run library, integration and CLI tests
 test:
-	$(GO) test ./pkg/...
+	$(GO) test ./...
+	cd $(CLI_DIR) && $(GO) test ./...
 
 ## help: list available targets
 help:
 	@grep -E '^## ' $(MAKEFILE_LIST) | sed -e 's/^## //'
+
+.PHONY: test-record
+## test-record: save race-test events and timeout diagnostics for both modules
+test-record:
+	@sh scripts/test-record.sh "$(CLI_DIR)" $(GO)

@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +27,9 @@ type segment struct {
 
 // downloadInfo is the result of probing the remote resource.
 type downloadInfo struct {
+	complete     *rawhttp.Response
+	etag         string
+	coding       string
 	total        int64 // total size in bytes, -1 if unknown
 	acceptRanges bool
 }
@@ -33,6 +41,31 @@ func runDownload(ctx context.Context, sender *rawhttp.Sender, cfg *Config, u *ur
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rawhttp: %v\n", err)
 		return exitURLError
+	}
+
+	cfg = cloneConfig(cfg)
+	if cfg.RawRequest != "" {
+		wire, _, err := buildRawRequest(cfg.RawRequest, cfg.MaxRawRequestBytes, cfg.RejectRawNormalization)
+		if err != nil {
+			reportError(cfg, err)
+			return exitGenericError
+		}
+		// Download requests are GETs. Extract a single reusable header
+		// template before the range probe, including for stdin input.
+		template, effective, err := redirectRequest(wire, u, "", 303)
+		if err != nil {
+			reportError(cfg, err)
+			return exitGenericError
+		}
+		head, _, _ := bytes.Cut(template, []byte("\r\n\r\n"))
+		cfg.Headers = splitCRLFLines(string(head))[1:]
+		cfg.RawRequest = ""
+		cfg.User, cfg.Cookie = "", ""
+		t, u, err = parseTarget(effective.String())
+		if err != nil {
+			reportError(cfg, err)
+			return exitURLError
+		}
 	}
 
 	outName := downloadFilename(cfg, u)
@@ -55,33 +88,27 @@ func runDownload(ctx context.Context, sender *rawhttp.Sender, cfg *Config, u *ur
 	}
 	t, u = ft, fu
 
+	workers := effectiveConnections(info, parallel, chunkSize)
 	progressOn := !cfg.Silent && !cfg.NoProgress
 	if !cfg.Silent {
 		fmt.Fprintf(os.Stderr, "Downloading %s -> %s\n", cfg.URL, outName)
 		if info.total >= 0 {
 			fmt.Fprintf(os.Stderr, "Size: %s  Ranges: %v  Connections: %d\n",
-				humanBytes(info.total), info.acceptRanges, effectiveConnections(info, parallel))
+				humanBytes(info.total), info.acceptRanges, workers)
 		}
 	}
-
-	f, err := os.Create(outName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "rawhttp: %v\n", err)
-		return exitGenericError
-	}
-	defer f.Close()
 
 	bar := newProgressBar(info.total, progressOn)
 	bar.startRender()
 
 	// No range support or unknown size → single streamed download.
-	if !info.acceptRanges || info.total < 0 || parallel == 1 {
-		err = downloadSingle(ctx, sender, cfg, t, u, f, bar)
+	if info.complete != nil {
+		defer closeResp(info.complete)
+		err = saveDownloadBody(info.complete, outName, bar)
+	} else if !info.acceptRanges || info.total < 0 || parallel == 1 {
+		err = downloadSingle(ctx, sender, cfg, t, u, outName, bar)
 	} else {
-		if info.total > 0 {
-			_ = f.Truncate(info.total)
-		}
-		err = downloadSegmented(ctx, sender, cfg, t, u, f, bar, info.total, chunkSize, parallel)
+		err = downloadRangesToFile(ctx, sender, cfg, t, u, outName, bar, info, chunkSize, workers)
 	}
 	bar.finish()
 
@@ -96,54 +123,91 @@ func runDownload(ctx context.Context, sender *rawhttp.Sender, cfg *Config, u *ur
 	return exitOK
 }
 
+// Keep the destination intact until every range has been validated. Publishing
+// through the destination file preserves its permissions and link semantics.
+func downloadRangesToFile(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *target, u *url.URL, outName string, bar *progressBar, info *downloadInfo, chunkSize int64, parallel int) error {
+	stage, err := os.CreateTemp(filepath.Dir(outName), ".rawhttp-download-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(stage.Name())
+	defer stage.Close()
+	rc := cloneConfig(cfg)
+	hasCondition := false
+	for _, line := range rc.Headers {
+		if name, _, ok := splitHeader(line); ok && strings.EqualFold(name, "If-Match") {
+			hasCondition = true
+			break
+		}
+	}
+	if !hasCondition {
+		rc.Headers = append(rc.Headers, "If-Match: "+info.etag)
+	}
+	if err := downloadSegmented(ctx, sender, rc, t, u, stage, bar, info, chunkSize, parallel); err != nil {
+		return err
+	}
+	if _, err := stage.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return saveDownload(outName, stage)
+}
+
+func saveDownload(path string, src io.Reader) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(f, src)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
 // downloadSegmented splits the file into chunkSize segments and downloads them
 // with a pool of `parallel` workers, each writing to its own file offset.
 func downloadSegmented(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *target, u *url.URL,
-	f *os.File, bar *progressBar, total, chunkSize int64, parallel int) error {
-
+	f *os.File, bar *progressBar, info *downloadInfo, chunkSize int64, parallel int) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	segs := make(chan segment)
-	var firstErr atomic.Value
 	var wg sync.WaitGroup
-
-	worker := func() {
-		defer wg.Done()
-		for seg := range segs {
-			if firstErr.Load() != nil {
-				return
-			}
-			if err := fetchSegment(ctx, sender, cfg, t, u, f, bar, seg); err != nil {
-				firstErr.CompareAndSwap(nil, err)
-				return
-			}
-		}
-	}
-
+	var once sync.Once
+	var firstErr error
 	for i := 0; i < parallel; i++ {
 		wg.Add(1)
-		go worker()
-	}
-
-	go func() {
-		for start := int64(0); start < total; start += chunkSize {
-			end := start + chunkSize - 1
-			if end >= total {
-				end = total - 1
+		go func() {
+			defer wg.Done()
+			for seg := range segs {
+				if err := fetchSegment(ctx, sender, cfg, t, u, f, bar, seg, info); err != nil {
+					once.Do(func() { firstErr = err; cancel() })
+					return
+				}
 			}
-			segs <- segment{start: start, end: end}
-		}
-		close(segs)
-	}()
-
-	wg.Wait()
-	if v := firstErr.Load(); v != nil {
-		return v.(error)
+		}()
 	}
-	return nil
+send:
+	for start := int64(0); start < info.total; {
+		next := start + min(chunkSize, info.total-start)
+		select {
+		case segs <- segment{start: start, end: next - 1}:
+			start = next
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(segs)
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // fetchSegment downloads one byte range and writes it at the correct offset.
 func fetchSegment(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *target, u *url.URL,
-	f *os.File, bar *progressBar, seg segment) error {
+	f *os.File, bar *progressBar, seg segment, info *downloadInfo) error {
 
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", seg.start, seg.end)
 	resp, err := doRangeRequest(ctx, sender, cfg, t, u, rangeHeader)
@@ -159,6 +223,16 @@ func fetchSegment(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *t
 		return fmt.Errorf("server did not honour Range (status %d for %s); cannot segment", resp.StatusCode, rangeHeader)
 	}
 
+	got, total, ok := responseRange(resp)
+	if !ok || got != seg || total != info.total || resp.BodyBytes != seg.end-seg.start+1 {
+		return fmt.Errorf("invalid partial response for %s", rangeHeader)
+	}
+	if downloadCoding(resp.Headers) != info.coding {
+		return fmt.Errorf("content encoding changed during download for %s", rangeHeader)
+	}
+	if singleResponseHeader(resp.Headers, "ETag") != info.etag {
+		return fmt.Errorf("representation changed during download")
+	}
 	r, err := resp.Body.Reader()
 	if err != nil {
 		return err
@@ -166,14 +240,17 @@ func fetchSegment(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *t
 	defer r.Close()
 
 	ow := &offsetWriter{f: f, off: seg.start, bar: bar}
-	_, err = io.Copy(ow, r)
+	n, err := io.Copy(ow, r)
+	if err == nil && n != seg.end-seg.start+1 {
+		return io.ErrUnexpectedEOF
+	}
 	return err
 }
 
 // downloadSingle streams the whole resource in one request (used when the
 // server does not support ranges or the user requested a single connection).
 func downloadSingle(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *target, u *url.URL,
-	f *os.File, bar *progressBar) error {
+	outName string, bar *progressBar) error {
 
 	resp, err := doRangeRequest(ctx, sender, cfg, t, u, "")
 	if err != nil {
@@ -181,19 +258,31 @@ func downloadSingle(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t 
 	}
 	defer closeResp(resp)
 
-	if resp.StatusCode >= 400 {
+	switch resp.StatusCode {
+	case http.StatusNoContent, http.StatusResetContent, http.StatusPartialContent, http.StatusIMUsed:
+		return fmt.Errorf("status %d does not provide a complete download", resp.StatusCode)
+	}
+	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("server returned status %d", resp.StatusCode)
 	}
+	if len(resp.HeaderValues("Content-Range")) > 0 {
+		return fmt.Errorf("unexpected Content-Range in full download response")
+	}
+	return saveDownloadBody(resp, outName, bar)
+}
 
+func saveDownloadBody(resp *rawhttp.Response, outName string, bar *progressBar) error {
 	r, err := resp.Body.Reader()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
 
-	ow := &offsetWriter{f: f, off: 0, bar: bar}
-	_, err = io.Copy(ow, r)
-	return err
+	if err := saveDownload(outName, r); err != nil {
+		return err
+	}
+	bar.add(resp.BodyBytes)
+	return nil
 }
 
 // doRangeRequest builds and sends a GET for the given Range (empty = full body),
@@ -203,10 +292,10 @@ func doRangeRequest(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t 
 	rc.Method = "GET"
 	rc.Get = false
 	rc.Data = nil
-	rc.DataBinary = nil
-	rc.DataRaw = nil
 	rc.Forms = nil
 	rc.Head = false
+	rc.Range = ""
+	rc.Headers = dropHeaders(rc.Headers, "range", "content-length", "transfer-encoding", "trailer", "expect")
 	if rangeHeader != "" {
 		rc.Headers = append(rc.Headers, "Range: "+rangeHeader)
 	}
@@ -219,7 +308,16 @@ func doRangeRequest(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t 
 	if err != nil {
 		return nil, err
 	}
-	return sender.Do(ctx, req, opts)
+	// Downloads consume the payload and headers only.
+	opts.OmitHTTP2Raw = true
+	resp, err := sender.Do(ctx, req, opts)
+	if err != nil {
+		if resp != nil {
+			err = errors.Join(err, resp.Close())
+		}
+		return nil, err
+	}
+	return resp, nil
 }
 
 // resolveAndProbe follows redirects (when -L) using lightweight Range probes and
@@ -227,7 +325,7 @@ func doRangeRequest(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t 
 // what every subsequent range/segment request must use.
 func resolveAndProbe(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t *target, u *url.URL) (*downloadInfo, *target, *url.URL, error) {
 	maxHops := cfg.MaxRedirs
-	if maxHops <= 0 {
+	if maxHops < 0 {
 		maxHops = 50
 	}
 	for hop := 0; ; hop++ {
@@ -237,7 +335,11 @@ func resolveAndProbe(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t
 		}
 
 		if cfg.FollowRedirects && isRedirect(resp.StatusCode) {
-			loc := firstHeader(resp.Headers, "Location")
+			loc, err := redirectLocation(resp)
+			if err != nil {
+				closeResp(resp)
+				return nil, nil, nil, err
+			}
 			if loc != "" {
 				if hop >= maxHops {
 					closeResp(resp)
@@ -248,17 +350,23 @@ func resolveAndProbe(ctx context.Context, sender *rawhttp.Sender, cfg *Config, t
 				if perr != nil {
 					return nil, nil, nil, fmt.Errorf("invalid redirect target %q: %w", loc, perr)
 				}
+				if next.Hostname() == "" || (next.Scheme != "http" && next.Scheme != "https") {
+					return nil, nil, nil, fmt.Errorf("unsupported redirect target %q", next.String())
+				}
 				nt, nu, terr := parseTarget(next.String())
 				if terr != nil {
 					return nil, nil, nil, terr
 				}
+				stripRedirectCredentials(cfg, u, nu)
 				t, u = nt, nu
 				continue
 			}
 		}
 
 		info := classifyProbe(resp)
-		closeResp(resp)
+		if info.complete == nil {
+			closeResp(resp)
+		}
 		return info, t, u, nil
 	}
 }
@@ -272,16 +380,21 @@ func classifyProbe(resp *rawhttp.Response) *downloadInfo {
 
 	switch resp.StatusCode {
 	case 206:
-		info.acceptRanges = true
-		// Content-Range: bytes 0-0/12345
-		if cr := firstHeader(resp.Headers, "Content-Range"); cr != "" {
-			if i := strings.LastIndex(cr, "/"); i >= 0 {
-				if n, err := strconv.ParseInt(strings.TrimSpace(cr[i+1:]), 10, 64); err == nil {
-					info.total = n
-				}
+		r, total, ok := responseRange(resp)
+		if ok && r == (segment{0, 0}) && resp.BodyBytes == 1 {
+			info.total = total
+			if total == 1 {
+				// The validated probe already contains the entire representation.
+				info.complete = resp
 			}
+			info.etag = singleResponseHeader(resp.Headers, "ETag")
+			info.coding = downloadCoding(resp.Headers)
+			info.acceptRanges = strongETag(info.etag)
 		}
 	default:
+		if resp.StatusCode == 200 && len(resp.HeaderValues("Content-Range")) == 0 {
+			info.complete = resp
+		}
 		// 200 (or anything else): the server did not honour our range probe, so we
 		// must NOT segment. Use Content-Length only for the progress total.
 		if cl := firstHeader(resp.Headers, "Content-Length"); cl != "" {
@@ -291,6 +404,57 @@ func classifyProbe(resp *rawhttp.Response) *downloadInfo {
 		}
 	}
 	return info
+}
+
+// Range offsets refer to the coded representation. Compare ordered coding
+// names across the probe and segments, allowing equivalent field formatting.
+func downloadCoding(headers map[string][]string) string {
+	var codings []string
+	for token := range strings.SplitSeq(contentEncoding(headers), ",") {
+		name := strings.ToLower(strings.Trim(token, " \t"))
+		if name != "" && name != "identity" {
+			codings = append(codings, name)
+		}
+	}
+	return strings.Join(codings, ",")
+}
+
+func singleResponseHeader(headers map[string][]string, name string) string {
+	for k, values := range headers {
+		if strings.EqualFold(k, name) && len(values) == 1 {
+			return values[0]
+		}
+	}
+	return ""
+}
+
+func strongETag(v string) bool {
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+		return false
+	}
+	for _, b := range []byte(v[1 : len(v)-1]) {
+		if b < 0x21 || b == '"' || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func responseRange(resp *rawhttp.Response) (segment, int64, bool) {
+	unit, spec, ok := strings.Cut(singleResponseHeader(resp.Headers, "Content-Range"), " ")
+	if !ok || !strings.EqualFold(unit, "bytes") {
+		return segment{}, 0, false
+	}
+	bounds, size, _ := strings.Cut(spec, "/")
+	a, b, _ := strings.Cut(bounds, "-")
+	parse := func(s string) (int64, bool) {
+		n, err := strconv.ParseUint(s, 10, 63)
+		return int64(n), err == nil
+	}
+	start, aok := parse(a)
+	end, bok := parse(b)
+	total, tok := parse(size)
+	return segment{start, end}, total, aok && bok && tok && start <= end && end < total
 }
 
 // offsetWriter writes sequential data to a fixed file offset and reports
@@ -318,11 +482,12 @@ func downloadFilename(cfg *Config, u *url.URL) string {
 	return remoteName(u.String())
 }
 
-func effectiveConnections(info *downloadInfo, parallel int) int {
-	if !info.acceptRanges || info.total < 0 {
+func effectiveConnections(info *downloadInfo, parallel int, chunkSize int64) int {
+	if !info.acceptRanges || info.total <= 0 {
 		return 1
 	}
-	return parallel
+	segments := 1 + (info.total-1)/chunkSize
+	return int(min(int64(parallel), segments))
 }
 
 func atomicTotal(bar *progressBar) int64 {
@@ -348,7 +513,7 @@ func parseSize(s string) (int64, error) {
 		s = s[:len(s)-1]
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid chunk size %q", s)
 	}
 	return n * mult, nil

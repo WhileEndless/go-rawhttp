@@ -1,5 +1,10 @@
 # go-rawhttp v2.0.0 - Comprehensive Proxy Implementation Plan
 
+> Archived design document. Its dates, draft version labels and examples
+> record earlier planning. For the published API and versions, see the
+> [API reference](API.md), [upgrade guide](MIGRATION.md), and
+> [changelog](../CHANGELOG.md).
+
 **Version:** 2.0.0
 **Type:** MAJOR (Breaking Changes)
 **Date:** 2025-11-23

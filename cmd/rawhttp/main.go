@@ -16,6 +16,8 @@ import (
 
 	flag "github.com/spf13/pflag"
 
+	"github.com/WhileEndless/go-rawhttp/cmd/rawhttp/render"
+
 	rawhttp "github.com/WhileEndless/go-rawhttp"
 )
 
@@ -57,7 +59,7 @@ func run(args []string) int {
 		return exitGenericError
 	}
 
-	_, u, err := parseTarget(cfg.URL)
+	target, u, err := parseTarget(cfg.URL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rawhttp: %v\n", err)
 		return exitURLError
@@ -72,7 +74,15 @@ func run(args []string) int {
 		defer cancel()
 	}
 
+	if cfg.Pipeline || cfg.RawResponse {
+		if err := runHTTP1(ctx, cfg, target, u); err != nil {
+			reportError(cfg, err)
+			return classifyError(err)
+		}
+		return exitOK
+	}
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 
 	// Download manager mode: --download or -j/--parallel > 1.
 	if cfg.Download || cfg.Parallel > 1 {
@@ -103,6 +113,18 @@ func run(args []string) int {
 	}
 
 	if err != nil {
+		if res != nil {
+			defer closeResp(res.resp)
+			resp := res.resp
+			if cfg.CaptureMismatchedBody && errors.Is(err, rawhttp.ErrResponseContentLength) &&
+				resp != nil && resp.StatusCode > 0 && (!cfg.Fail || resp.StatusCode < 400) {
+				if outputErr := writeResponseOutput(cfg, resp, true); outputErr != nil {
+					reportError(cfg, outputErr)
+					reportError(cfg, err)
+					return exitGenericError
+				}
+			}
+		}
 		reportError(cfg, err)
 		return classifyError(err)
 	}
@@ -122,7 +144,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "rawhttp: HTTP/2 not available, used %s\n", res.resp.HTTPVersion)
 	}
 
-	if err := writeOutput(cfg, res.resp, res.finalURL.String()); err != nil {
+	if err := writeOutput(cfg, res.resp); err != nil {
 		if !cfg.Silent {
 			fmt.Fprintf(os.Stderr, "rawhttp: %v\n", err)
 		}
@@ -133,7 +155,12 @@ func run(args []string) int {
 		printTimings(res.resp)
 	}
 	if cfg.WriteOut != "" {
-		writeOut(cfg.WriteOut, res, cfg)
+		if err := writeOut(cfg.WriteOut, res, cfg); err != nil {
+			if !cfg.Silent {
+				fmt.Fprintf(os.Stderr, "rawhttp: could not write --write-out output: %v\n", err)
+			}
+			return exitGenericError
+		}
 	}
 
 	return exitOK
@@ -151,16 +178,20 @@ func reportError(cfg *Config, err error) {
 		// In verbose mode include the underlying detail too.
 		msg = fmt.Sprintf("%s (%v)", msg, err)
 	}
-	fmt.Fprintf(os.Stderr, "rawhttp: %s\n", msg)
+	fmt.Fprintf(os.Stderr, "rawhttp: %s\n", render.SanitizeLine(msg))
 }
 
 // describeError maps a transport error to a human-friendly message.
 func describeError(err error) string {
 	switch {
 	case rawhttp.IsTimeoutError(err) || errors.Is(err, context.DeadlineExceeded):
-		return "operation timed out (no response from server)"
+		return "operation timed out"
 	case errors.Is(err, context.Canceled):
 		return "request canceled"
+	case errors.Is(err, rawhttp.ErrResponseBodyLimit):
+		return "response body exceeded the configured byte limit"
+	case errors.Is(err, rawhttp.ErrResponseContentLength):
+		return "invalid or mismatched response Content-Length"
 	}
 	switch rawhttp.GetErrorType(err) {
 	case string(rawhttp.ErrorTypeDNS):
@@ -174,7 +205,11 @@ func describeError(err error) string {
 	case string(rawhttp.ErrorTypeProtocol):
 		return "received no valid HTTP response (connection closed or malformed reply)"
 	case string(rawhttp.ErrorTypeIO):
-		return "connection error while reading the response"
+		var fileErr *os.PathError
+		if errors.As(err, &fileErr) {
+			return fileErr.Error()
+		}
+		return "I/O operation failed"
 	}
 	return err.Error()
 }

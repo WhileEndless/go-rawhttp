@@ -1,5 +1,10 @@
 # HTTP/2 Implementation Report for go-rawhttp
 
+> Archived design document. Its dates, draft version labels and examples
+> record earlier planning. For the published API and versions, see the
+> [API reference](API.md), [upgrade guide](MIGRATION.md), and
+> [changelog](../CHANGELOG.md).
+
 **Date**: 2025-09-24  
 **Author**: Technical Analysis Team  
 **Status**: PENDING APPROVAL

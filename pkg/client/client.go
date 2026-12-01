@@ -13,14 +13,22 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/WhileEndless/go-rawhttp/internal/connstate"
+	"github.com/WhileEndless/go-rawhttp/internal/responsebody"
 	"github.com/WhileEndless/go-rawhttp/pkg/buffer"
 	"github.com/WhileEndless/go-rawhttp/pkg/errors"
 	"github.com/WhileEndless/go-rawhttp/pkg/timing"
 	"github.com/WhileEndless/go-rawhttp/pkg/transport"
+	"golang.org/x/net/http/httpguts"
 )
+
+// ErrResponseBodyLimit indicates a stored response exceeded MaxResponseBodyBytes.
+var ErrResponseBodyLimit = responsebody.ErrLimit
+
+// ErrResponseContentLength identifies invalid or mismatched response Content-Length.
+var ErrResponseContentLength = responsebody.ErrLength
 
 const (
 	maxHeaderBytes = 64 * 1024
@@ -68,7 +76,8 @@ type ProxyConfig struct {
 	// Required field.
 	Type string `json:"type"`
 
-	// Host is the proxy server hostname or IP address.
+	// Host is the proxy server hostname or IP address, without a port.
+	// IPv6 literals may include brackets.
 	// Required field.
 	Host string `json:"host"`
 
@@ -90,7 +99,7 @@ type ProxyConfig struct {
 	// Ignored for SOCKS4 (which only has username/user ID).
 	Password string `json:"password,omitempty"`
 
-	// ConnTimeout specifies the timeout for connecting to the proxy server.
+	// ConnTimeout bounds proxy connection setup, including negotiation.
 	// If zero, Options.ConnTimeout is used.
 	// This is separate from the timeout for connecting to the target server.
 	ConnTimeout time.Duration `json:"conn_timeout,omitempty"`
@@ -98,6 +107,8 @@ type ProxyConfig struct {
 	// ProxyHeaders specifies custom headers to include in the HTTP CONNECT request.
 	// Only applies to "http" and "https" proxy types.
 	// Ignored for SOCKS proxies.
+	// An explicit Host must match the tunnel authority. An explicit
+	// Proxy-Authorization field is mutually exclusive with Username.
 	//
 	// Example:
 	//   ProxyHeaders: map[string]string{
@@ -114,18 +125,20 @@ type ProxyConfig struct {
 	//   TLSConfig: &tls.Config{InsecureSkipVerify: true}
 	TLSConfig *tls.Config `json:"-"`
 
-	// ResolveDNSViaProxy controls DNS resolution for SOCKS5 proxies.
-	// - true (default): Target hostname is sent to SOCKS5 proxy, which resolves DNS
-	// - false: DNS is resolved locally before connecting to SOCKS5 proxy
-	//
-	// Only applies to Type="socks5". Ignored for other proxy types.
-	// HTTP proxies always resolve DNS locally (CONNECT uses hostname).
-	// SOCKS4 always resolves DNS locally (requires IPv4 address).
+	// ResolveDNSViaProxy sends the origin hostname through an HTTP/HTTPS
+	// CONNECT or SOCKS5 tunnel when ConnectIP is unset. The byte-oriented
+	// HTTP/2 CONNECT path already forwards the hostname by default.
+	// SOCKS4 requires local IPv4 resolution.
 	ResolveDNSViaProxy bool `json:"resolve_dns_via_proxy,omitempty"`
 }
 
 // Options controls how the Client establishes connections and reads responses.
 type Options struct {
+	// MaxInformationalResponses bounds 1xx blocks in stored responses, DoStream and WebSocket handshakes.
+	// Zero uses 32. Without a Got1xxResponse hook, DoStream and extended
+	// CONNECT use the transport header byte budget instead.
+	MaxInformationalResponses uint32
+
 	Scheme    string
 	Host      string
 	Port      int
@@ -153,6 +166,10 @@ type Options struct {
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
 
+	// ExpectContinueTimeout bounds the HTTP/1.1 wait before sending a body
+	// when Expect: 100-continue is present. Zero uses one second.
+	ExpectContinueTimeout time.Duration
+
 	// DisableReadDeadlineFallback controls the read-deadline safety net (v2.2.0+).
 	//
 	// When ReadTimeout == 0, the client normally applies a fallback deadline to the
@@ -164,11 +181,66 @@ type Options struct {
 	// (including the response head). Default: false (fallback active).
 	DisableReadDeadlineFallback bool
 
+	// HTTP1MaxResponseHeaderBytes limits each status line and each complete
+	// header or trailer block in Do and PipelineClient, including line endings.
+	// Nonpositive values use 64 KiB.
+	HTTP1MaxResponseHeaderBytes int
+
+	// HTTP1MaxChunkLineBytes limits each response chunk-size line, including
+	// extensions and the line ending. Nonpositive values use 64 KiB.
+	HTTP1MaxChunkLineBytes int
+
+	// HTTP1MaxContentLength bounds the declared size of fixed-length response
+	// bodies in Do and PipelineClient. Nonpositive values use 1 TiB.
+	HTTP1MaxContentLength int64
+	// HTTP1CaptureMismatchedBody captures a stored response through EOF on
+	// a connection declared nonpersistent. It applies to single requests.
+	HTTP1CaptureMismatchedBody bool
+
+	// StreamMaxResponseHeaderBytes configures net/http response header limits in
+	// DoStream. Zero uses the transport default. HTTP/2 accounts for field overhead.
+	StreamMaxResponseHeaderBytes uint32
+
+	// StreamBodyReadTimeout bounds each DoStream response body Read. A positive
+	// timeout terminates a stalled exchange. Time between reads is unrestricted.
+	// Nonpositive values disable this timeout. Protocol upgrades are excluded.
+	StreamBodyReadTimeout time.Duration
+
+	// StreamMaxResponseBodyBytes caps the payload returned by DoStream.
+	// Nonpositive values are unlimited. Protocol upgrades are excluded.
+	StreamMaxResponseBodyBytes int64
+
 	// Body memory limit before spilling to disk (default: 4MB)
 	BodyMemLimit int64
 
+	// MaxResponseBodyBytes bounds stored response payload before content
+	// decoding. A nonpositive value disables the limit.
+	MaxResponseBodyBytes int64
+
+	// HTTP2CaptureMismatchedBody reads stored HTTP/2 response DATA through
+	// END_STREAM despite an invalid or mismatched Content-Length.
+	HTTP2CaptureMismatchedBody bool
+
+	// OmitHTTP2Raw skips the reconstructed text copy of an HTTP/2 response.
+	// Body, headers, trailers and partial-response diagnostics remain available.
+	OmitHTTP2Raw bool
+
+	// ResponseBodyWriter optionally receives response payload as it arrives.
+	// Writes are synchronous. The caller owns the writer.
+	ResponseBodyWriter io.Writer
+
 	// Protocol selection (http/1.1 or http/2)
 	Protocol string
+	// HTTP2PriorKnowledge sends the HTTP/2 preface directly on cleartext connections.
+	HTTP2PriorKnowledge bool
+	// RetryH2CUpgradeWithPriorKnowledge permits one direct HTTP/2 attempt after
+	// a clean legacy Upgrade GOAWAY that excludes the application stream.
+	RetryH2CUpgradeWithPriorKnowledge bool
+	// DisableHTTP2HealthPing suppresses periodic probes on idle pooled HTTP/2 connections.
+	DisableHTTP2HealthPing bool
+	// HTTP2ControlWriteTimeout bounds control processing on Sender.Do HTTP/2 connections.
+	// Nonpositive values use one second.
+	HTTP2ControlWriteTimeout time.Duration
 
 	// EnableProtocolFallback controls automatic protocol downgrade behavior (DEF-16, v2.1.4+).
 	//
@@ -187,7 +259,8 @@ type Options struct {
 	HTTP2Settings *HTTP2Settings
 
 	// Connection pooling and reuse
-	ReuseConnection bool // Enable Keep-Alive and connection pooling
+	ReuseConnection   bool // Enable Keep-Alive and connection pooling
+	DisableStaleRetry bool // Return the first stale-connection error from Do, including when pooling is enabled.
 
 	// Upstream proxy configuration (v2.0.0+)
 	// Use ParseProxyURL for simple cases or create ProxyConfig for advanced control.
@@ -238,31 +311,35 @@ type Options struct {
 	TLSRenegotiation tls.RenegotiationSupport
 
 	// Cipher Suite Control (v1.2.0+)
-	// Specify allowed cipher suites in order of preference
-	// If nil, Go's default secure cipher suites are used
+	// Allowed cipher suites for TLS 1.2 and earlier. A nil list uses Go defaults.
+	// An explicitly empty list permits no suites for those versions.
 	// Use CipherSuites field in TLSConfig for more control
 	CipherSuites []uint16
 }
 
 // Response represents a parsed HTTP response.
 type Response struct {
-	StatusLine  string
-	StatusCode  int
-	Method      string // HTTP method from the request (e.g., "GET", "POST", "HEAD")
-	Headers     map[string][]string
-	Body        *buffer.Buffer
-	Raw         *buffer.Buffer
-	Timings     timing.Metrics
-	BodyBytes   int64
-	RawBytes    int64
-	HTTPVersion string // "HTTP/1.1" or "HTTP/2"
-	Metrics     *timing.Metrics
+	Informational   []InformationalResponse
+	Trailers        map[string][]string
+	Incomplete      bool
+	StatusLine      string
+	StatusCode      int
+	Method          string // HTTP method from the request (e.g., "GET", "POST", "HEAD")
+	Headers         map[string][]string
+	Body            *buffer.Buffer
+	Raw             *buffer.Buffer
+	Timings         timing.Metrics
+	BodyBytes       int64
+	BodyWriterBytes int64 // Bytes the application ResponseBodyWriter reported accepting.
+	RawBytes        int64
+	HTTPVersion     string // "HTTP/1.1" or "HTTP/2"
+	Metrics         *timing.Metrics
 
 	// Connection metadata - Basic network information
-	ConnectedIP          string // Actual IP address connected to (after DNS resolution)
-	ConnectedPort        int    // Actual port connected to
-	NegotiatedProtocol   string // Negotiated protocol (e.g., "HTTP/1.1", "HTTP/2", "h2")
-	ConnectionReused     bool   // Whether the connection was reused from pool
+	ConnectedIP        string // Actual IP address connected to (after DNS resolution)
+	ConnectedPort      int    // Actual port connected to
+	NegotiatedProtocol string // Negotiated protocol (e.g., "HTTP/1.1", "HTTP/2", "h2")
+	ConnectionReused   bool   // Whether the connection was reused from pool
 
 	// Enhanced connection metadata - Socket-level information
 	LocalAddr    string // Local socket address (e.g., "192.168.1.100:54321")
@@ -275,8 +352,10 @@ type Response struct {
 	TLSServerName  string // TLS Server Name (SNI)
 
 	// Enhanced TLS metadata - Session information
-	TLSSessionID string // TLS session ID (hex-encoded)
-	TLSResumed   bool   // Whether TLS session was resumed
+	TLSSessionID     string // TLS session ID (hex-encoded)
+	TLSALPN          string // Exact ALPN selected by the origin TLS handshake, empty if none.
+	TLSChainVerified bool   // Origin handshake has at least one verified certificate chain.
+	TLSResumed       bool   // Whether TLS session was resumed
 
 	// Proxy metadata (v2.0.0+)
 	ProxyUsed bool   // Whether the request was routed through an upstream proxy
@@ -287,8 +366,8 @@ type Response struct {
 // HTTP2Settings contains HTTP/2 specific configuration.
 // These settings map directly to HTTP/2 SETTINGS frame parameters (RFC 7540).
 type HTTP2Settings struct {
-	// MaxConcurrentStreams limits the number of concurrent streams (SETTINGS_MAX_CONCURRENT_STREAMS).
-	// Default: unlimited. Set to control server resource usage.
+	// MaxConcurrentStreams advertises the limit for peer-initiated streams.
+	// Zero omits this setting. With nil HTTP2Settings the client advertises 100.
 	MaxConcurrentStreams uint32
 
 	// InitialWindowSize sets the initial flow control window size (SETTINGS_INITIAL_WINDOW_SIZE).
@@ -303,7 +382,7 @@ type HTTP2Settings struct {
 	// Default: unlimited. Set to protect against large header attacks.
 	MaxHeaderListSize uint32
 
-	// HeaderTableSize sets the HPACK header compression table size (SETTINGS_HEADER_TABLE_SIZE).
+	// HeaderTableSize limits the HPACK dynamic table for response headers (SETTINGS_HEADER_TABLE_SIZE).
 	// Default: 4096 bytes.
 	HeaderTableSize uint32
 
@@ -391,7 +470,7 @@ func parseMethod(req []byte) string {
 	if idx <= 0 {
 		return ""
 	}
-	return strings.ToUpper(string(req[:idx]))
+	return string(req[:idx])
 }
 
 // Do executes the HTTP request using raw sockets.
@@ -405,29 +484,7 @@ func (c *Client) Do(ctx context.Context, req []byte, opts Options) (*Response, e
 		return nil, errors.NewValidationError("request cannot be empty")
 	}
 
-	// Create transport config
-	transportConfig := transport.Config{
-		Scheme:          opts.Scheme,
-		Host:            opts.Host,
-		Port:            opts.Port,
-		ConnectIP:       opts.ConnectIP,
-		SNI:             opts.SNI,
-		DisableSNI:      opts.DisableSNI,
-		InsecureTLS:     opts.InsecureTLS,
-		ConnTimeout:     opts.ConnTimeout,
-		DNSTimeout:      opts.DNSTimeout,
-		ReadTimeout:     opts.ReadTimeout,
-		WriteTimeout:    opts.WriteTimeout,
-		ReuseConnection: opts.ReuseConnection,
-		Proxy:           convertProxyConfig(opts.Proxy),
-		CustomCACerts:   opts.CustomCACerts,
-		ClientCertPEM:   opts.ClientCertPEM,
-		ClientKeyPEM:    opts.ClientKeyPEM,
-		ClientCertFile:  opts.ClientCertFile,
-		ClientKeyFile:   opts.ClientKeyFile,
-		TLSConfig:       opts.TLSConfig,
-	}
-
+	transportConfig := opts.transportConfig()
 	// v2.1.1+: Retry loop for stale connection handling
 	// Maximum 1 retry on stale connection error (broken pipe, connection reset)
 	const maxRetries = 1
@@ -435,6 +492,14 @@ func (c *Client) Do(ctx context.Context, req []byte, opts Options) (*Response, e
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		resp, err, shouldRetry := c.doRequest(ctx, req, opts, transportConfig, attempt > 0)
+		if canceled := ctx.Err(); canceled != nil {
+			// A TLS peer can finish its response as cancellation closes the
+			// connection. Preserve both the response and the caller's cause.
+			if err == nil {
+				err = canceled
+			}
+			return resp, errors.WithContextCause(ctx, err)
+		}
 		if err == nil {
 			return resp, nil
 		}
@@ -446,7 +511,7 @@ func (c *Client) Do(ctx context.Context, req []byte, opts Options) (*Response, e
 		// (broken pipe / reset / closed, or an EOF/timeout on the first read of a
 		// reused connection), so we trust that signal here. The retry attempt forces
 		// a fresh connection (see ForceNewConn threading in doRequest).
-		if shouldRetry && attempt < maxRetries && opts.ReuseConnection {
+		if shouldRetry && !opts.DisableStaleRetry && safeMethod(parseMethod(req)) && ctx.Err() == nil && attempt < maxRetries && opts.ReuseConnection {
 			continue
 		}
 
@@ -455,6 +520,42 @@ func (c *Client) Do(ctx context.Context, req []byte, opts Options) (*Response, e
 	}
 
 	return nil, lastErr
+}
+
+func (opts Options) expectContinueWait() time.Duration {
+	if opts.ExpectContinueTimeout == 0 {
+		return time.Second
+	}
+	return opts.ExpectContinueTimeout
+}
+
+func (opts Options) transportConfig() transport.Config {
+	// Create transport config
+	return transport.Config{
+		Scheme:           opts.Scheme,
+		Host:             opts.Host,
+		Port:             opts.Port,
+		ConnectIP:        opts.ConnectIP,
+		SNI:              opts.SNI,
+		DisableSNI:       opts.DisableSNI,
+		InsecureTLS:      opts.InsecureTLS,
+		ConnTimeout:      opts.ConnTimeout,
+		DNSTimeout:       opts.DNSTimeout,
+		ReadTimeout:      opts.ReadTimeout,
+		WriteTimeout:     opts.WriteTimeout,
+		ReuseConnection:  opts.ReuseConnection,
+		Proxy:            convertProxyConfig(opts.Proxy),
+		CustomCACerts:    opts.CustomCACerts,
+		ClientCertPEM:    opts.ClientCertPEM,
+		ClientKeyPEM:     opts.ClientKeyPEM,
+		ClientCertFile:   opts.ClientCertFile,
+		ClientKeyFile:    opts.ClientKeyFile,
+		TLSConfig:        opts.TLSConfig,
+		MinTLSVersion:    opts.MinTLSVersion,
+		MaxTLSVersion:    opts.MaxTLSVersion,
+		CipherSuites:     opts.CipherSuites,
+		TLSRenegotiation: opts.TLSRenegotiation,
+	}
 }
 
 // doRequest performs the actual HTTP request.
@@ -487,7 +588,11 @@ func (c *Client) doRequest(ctx context.Context, req []byte, opts Options, transp
 
 	// Handle connection cleanup based on pooling settings and errors
 	defer func() {
-		if staleError || !opts.ReuseConnection || !reusable {
+		if !opts.ReuseConnection {
+			conn.Close()
+			return
+		}
+		if ctx.Err() != nil || staleError || !reusable {
 			// Close connection on error, ambiguous framing, or when pooling is disabled
 			c.transport.CloseConnectionWithMetadata(opts.Host, opts.Port, conn, connMetadata)
 		} else {
@@ -500,53 +605,37 @@ func (c *Client) doRequest(ctx context.Context, req []byte, opts Options, transp
 	method := parseMethod(req)
 
 	// Initialize response
-	rawBufferSize := opts.BodyMemLimit
-	if rawBufferSize == 0 {
-		rawBufferSize = 4 * 1024 * 1024 // Default 4MB
-	}
-	rawBufferSize += 1024 * 1024 // Add 1MB overhead for headers
-	if rawBufferSize > 100*1024*1024 {
-		rawBufferSize = 100 * 1024 * 1024 // Cap at 100MB
-	}
-
-	response := &Response{
-		Method:             method,
-		Headers:            make(map[string][]string),
-		Body:               buffer.New(opts.BodyMemLimit),
-		Raw:                buffer.New(rawBufferSize),
-		ConnectedIP:        connMetadata.ConnectedIP,
-		ConnectedPort:      connMetadata.ConnectedPort,
-		NegotiatedProtocol: connMetadata.NegotiatedProtocol,
-		ConnectionReused:   connMetadata.ConnectionReused,
-		LocalAddr:          connMetadata.LocalAddr,
-		RemoteAddr:         connMetadata.RemoteAddr,
-		ConnectionID:       connMetadata.ConnectionID,
-		TLSVersion:         connMetadata.TLSVersion,
-		TLSCipherSuite:     connMetadata.TLSCipherSuite,
-		TLSServerName:      connMetadata.TLSServerName,
-		TLSSessionID:       connMetadata.TLSSessionID,
-		TLSResumed:         connMetadata.TLSResumed,
-		ProxyUsed:          connMetadata.ProxyUsed,
-		ProxyType:          connMetadata.ProxyType,
-		ProxyAddr:          connMetadata.ProxyAddr,
-	}
+	response := newResponse(opts, method, connMetadata)
+	reader := bufio.NewReader(conn)
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 
 	// Send request
-	if err := c.sendRequest(conn, req, opts.WriteTimeout); err != nil {
+	head, pendingBody := splitExpectRequest(req)
+	if err := c.sendRequest(conn, head, opts.WriteTimeout); err != nil {
 		// The server may have rejected the request early (e.g. a WAF/load balancer)
 		// and already written a complete response, then closed/RST the socket while
 		// we were still writing the request body. A broken-pipe / connection-reset
 		// on write does NOT mean the response is gone — it may already be waiting in
 		// the receive buffer. Try to read it (exactly like curl) before treating the
 		// write error as fatal.
-		if isStaleConnectionError(err) {
-			if rerr := c.readResponse(conn, response, opts, timer, &reusable); rerr == nil {
+		if connstate.IsClosed(err) {
+			readErr := c.readResponse(ctx, reader, conn, response, opts, timer, &reusable, nil)
+			if readErr == nil {
 				// A complete, well-framed response arrived despite the failed write.
 				reusable = false // half-written/closing socket: never pool it
 				response.Timings = timer.GetMetrics()
 				response.BodyBytes = response.Body.Size()
 				response.RawBytes = response.Raw.Size()
 				return response, nil, false
+			}
+			if response.Raw.Size() > 0 {
+				reusable = false
+				response.Incomplete = true
+				response.RawBytes = response.Raw.Size()
+				response.BodyBytes = response.Body.Size()
+				response.Timings = timer.GetMetrics()
+				return response, stderrors.Join(ErrIncomplete, err, readErr), false
 			}
 			// No usable response on the wire: fall back to stale handling.
 			staleError = true
@@ -560,7 +649,7 @@ func (c *Client) doRequest(ctx context.Context, req []byte, opts Options, transp
 	}
 
 	// Read response
-	if err := c.readResponse(conn, response, opts, timer, &reusable); err != nil {
+	if err := c.readResponse(ctx, reader, conn, response, opts, timer, &reusable, pendingBody); err != nil {
 		// EOF/timeout on the very first read of a reused connection means the server
 		// closed the pooled keep-alive connection; retry transparently on a fresh one.
 		if stderrors.Is(err, errStaleFirstRead) {
@@ -571,7 +660,7 @@ func (c *Client) doRequest(ctx context.Context, req []byte, opts Options, transp
 		}
 
 		// Check for stale connection during read (broken pipe / reset mid-response)
-		if isStaleConnectionError(err) {
+		if response.Raw.Size() == 0 && connstate.IsClosed(err) {
 			staleError = true
 			response.Body.Close()
 			response.Raw.Close()
@@ -587,14 +676,21 @@ func (c *Client) doRequest(ctx context.Context, req []byte, opts Options, transp
 		response.RawBytes = response.Raw.Size()
 
 		// Auto-close buffers on specific errors to prevent leaks
-		if errors.IsTimeoutError(err) || errors.IsContextCanceled(err) {
+		if response.Raw.Size() == 0 && (errors.IsTimeoutError(err) || errors.IsContextCanceled(err) || ctx.Err() != nil) {
 			response.Body.Close()
 			response.Raw.Close()
 			return nil, err, false
 		}
-		return response, err, false // Return partial response for other errors
+		if response.RawBytes > 0 {
+			response.Incomplete = true
+			err = stderrors.Join(ErrIncomplete, err)
+		}
+		return response, err, false
 	}
 
+	if reader.Buffered() > 0 || !requestPersistent(req) {
+		reusable = false
+	}
 	// Set final metrics
 	response.Timings = timer.GetMetrics()
 	response.BodyBytes = response.Body.Size()
@@ -603,18 +699,54 @@ func (c *Client) doRequest(ctx context.Context, req []byte, opts Options, transp
 	return response, nil, false
 }
 
-func (c *Client) sendRequest(conn net.Conn, req []byte, writeTimeout time.Duration) error {
+func newResponse(opts Options, method string, connMetadata *transport.ConnectionMetadata) *Response {
+	body, raw := buffer.NewResponseBuffers(opts.BodyMemLimit)
+
+	return &Response{
+		Method:             method,
+		Headers:            make(map[string][]string),
+		Body:               body,
+		Raw:                raw,
+		ConnectedIP:        connMetadata.ConnectedIP,
+		ConnectedPort:      connMetadata.ConnectedPort,
+		NegotiatedProtocol: connMetadata.NegotiatedProtocol,
+		ConnectionReused:   connMetadata.ConnectionReused,
+		LocalAddr:          connMetadata.LocalAddr,
+		RemoteAddr:         connMetadata.RemoteAddr,
+		ConnectionID:       connMetadata.ConnectionID,
+		TLSVersion:         connMetadata.TLSVersion,
+		TLSCipherSuite:     connMetadata.TLSCipherSuite,
+		TLSServerName:      connMetadata.TLSServerName,
+		TLSSessionID:       connMetadata.TLSSessionID,
+		TLSALPN:            connMetadata.TLSALPN,
+		TLSChainVerified:   connMetadata.TLSChainVerified,
+		TLSResumed:         connMetadata.TLSResumed,
+		ProxyUsed:          connMetadata.ProxyUsed,
+		ProxyType:          connMetadata.ProxyType,
+		ProxyAddr:          connMetadata.ProxyAddr,
+	}
+}
+
+func (c *Client) sendRequest(conn net.Conn, req []byte, writeTimeout time.Duration) (result error) {
 	if writeTimeout > 0 {
 		if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 			return errors.NewIOError("setting write deadline", err)
 		}
-		defer conn.SetWriteDeadline(time.Time{})
+		defer func() {
+			if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+				result = stderrors.Join(result, errors.NewIOError("clearing write deadline", err))
+			}
+		}()
 	}
 
 	// Handle partial writes by writing all data
 	written := 0
 	for written < len(req) {
-		n, err := conn.Write(req[written:])
+		remaining := req[written:]
+		n, err := conn.Write(remaining)
+		if n < 0 || n > len(remaining) || n == 0 && err == nil {
+			return errors.NewIOError("writing request", stderrors.Join(io.ErrShortWrite, err))
+		}
 		if err != nil {
 			return errors.NewIOError("writing request", err)
 		}
@@ -624,7 +756,7 @@ func (c *Client) sendRequest(conn net.Conn, req []byte, writeTimeout time.Durati
 	return nil
 }
 
-func (c *Client) readResponse(conn net.Conn, response *Response, opts Options, timer *timing.Timer, reusable *bool) error {
+func (c *Client) readResponse(ctx context.Context, reader *bufio.Reader, conn net.Conn, response *Response, opts Options, timer *timing.Timer, reusable *bool, pendingBody []byte) error {
 	readTimeout := opts.ReadTimeout
 
 	// Apply a read deadline. When ReadTimeout is set, it bounds the whole response.
@@ -632,78 +764,117 @@ func (c *Client) readResponse(conn net.Conn, response *Response, opts Options, t
 	// head (status line + headers) so a dead/half-open reused keep-alive connection
 	// fails fast instead of blocking forever; the body read is left unbounded so
 	// streaming / long-poll responses are unaffected (v2.2.0+, opt-out available).
-	headFallback := false
-	switch {
-	case readTimeout > 0:
-		if err := conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
-			return errors.NewIOError("setting read deadline", err)
+	headFallback := readTimeout <= 0 && !opts.DisableReadDeadlineFallback
+	var readDeadline time.Time
+	if readTimeout > 0 {
+		readDeadline = time.Now().Add(readTimeout)
+	} else if headFallback {
+		wait := opts.ConnTimeout
+		if wait <= 0 {
+			wait = 10 * time.Second
 		}
-	case !opts.DisableReadDeadlineFallback:
-		fb := opts.ConnTimeout
-		if fb <= 0 {
-			fb = 10 * time.Second
-		}
-		if err := conn.SetReadDeadline(time.Now().Add(fb)); err != nil {
-			return errors.NewIOError("setting read deadline", err)
-		}
-		headFallback = true
+		readDeadline = time.Now().Add(wait)
 	}
-
-	reader := bufio.NewReader(conn)
-
-	// Read status line
+	if err := conn.SetReadDeadline(readDeadline); err != nil {
+		return errors.NewIOError("setting read deadline", err)
+	}
+	defer conn.SetReadDeadline(time.Time{})
+	var expectDeadline time.Time
+	if len(pendingBody) > 0 {
+		expectDeadline = time.Now().Add(opts.expectContinueWait())
+	}
+	headerLimit := opts.HTTP1MaxResponseHeaderBytes
+	if headerLimit <= 0 {
+		headerLimit = maxHeaderBytes
+	}
+	maxHints := opts.MaxInformationalResponses
+	if maxHints == 0 {
+		maxHints = 32
+	}
 	timer.StartTTFB()
-	statusLine, err := c.readLine(reader)
-	timer.EndTTFB()
-	if err != nil {
-		// EOF/timeout on the first read of a reused pooled connection means the server
-		// closed the keep-alive connection; mark it for transparent retry on a fresh one.
-		if response.ConnectionReused && response.Raw.Size() == 0 && isFirstReadStale(err) {
-			return fmt.Errorf("%w: %w", errStaleFirstRead, err)
+	for {
+		if len(pendingBody) > 0 && (readDeadline.IsZero() || expectDeadline.Before(readDeadline)) {
+			if err := conn.SetReadDeadline(expectDeadline); err != nil {
+				return err
+			}
+			_, peekErr := reader.Peek(1)
+			var timeout net.Error
+			if stderrors.As(peekErr, &timeout) && timeout.Timeout() {
+				if err := c.sendRequest(conn, pendingBody, opts.WriteTimeout); err != nil {
+					return err
+				}
+				pendingBody = nil
+			}
+			if err := conn.SetReadDeadline(readDeadline); err != nil {
+				return err
+			}
 		}
-		return errors.NewProtocolError("reading status line", err)
-	}
 
-	response.StatusLine = statusLine
-	if _, err := response.Raw.Write([]byte(statusLine + "\r\n")); err != nil {
-		return err
+		var line string
+		var err error
+		if len(response.Informational) == 0 {
+			if _, err = reader.Peek(1); err == nil {
+				timer.EndTTFB()
+			}
+		}
+		if err == nil {
+			line, err = readWireLine(reader, response.Raw, headerLimit, false)
+		}
+		response.StatusLine = line
+		if err != nil {
+			if response.ConnectionReused && response.Raw.Size() == 0 && isFirstReadStale(err) {
+				return fmt.Errorf("%w: %w", errStaleFirstRead, err)
+			}
+			return err
+		}
+		if err := c.parseStatusLine(line, response); err != nil {
+			return err
+		}
+		informational := response.StatusCode >= 100 && response.StatusCode < 200 && response.StatusCode != 101
+		if informational && uint64(len(response.Informational)) >= uint64(maxHints) {
+			response.StatusCode = 0
+			response.StatusLine = ""
+			return errors.NewProtocolError("too many informational responses", nil)
+		}
+		headers, err := c.readHeaders(reader, response.Raw, headerLimit, false)
+		if informational {
+			code := response.StatusCode
+			response.Informational = append(response.Informational, InformationalResponse{StatusLine: line, StatusCode: code, Headers: headers, Incomplete: err != nil})
+			response.StatusCode = 0
+			response.StatusLine = ""
+			if err != nil {
+				return err
+			}
+			if code == 100 && len(pendingBody) > 0 {
+				if err := c.sendRequest(conn, pendingBody, opts.WriteTimeout); err != nil {
+					return err
+				}
+				pendingBody = nil
+			}
+			continue
+		}
+		response.Headers = headers
+		if err != nil {
+			return err
+		}
+		if len(pendingBody) > 0 {
+			*reusable = false
+		}
+		if headFallback {
+			conn.SetReadDeadline(time.Time{})
+		}
+		if headerToken(headers, "Connection", "close") || (response.HTTPVersion == "HTTP/1.0" && !headerToken(headers, "Connection", "keep-alive")) {
+			*reusable = false
+		} else {
+			opts.HTTP1CaptureMismatchedBody = false
+		}
+		return c.readBody(ctx, reader, response, headers, reusable, &opts, headerLimit)
 	}
-
-	// Parse status code and HTTP version
-	if err := c.parseStatusLine(statusLine, response); err != nil {
-		return err
-	}
-
-	// Read headers
-	headers, err := c.readHeaders(reader, response.Raw)
-	if err != nil {
-		return err
-	}
-	response.Headers = headers
-
-	// Response head fully read: lift the fallback deadline so the body read is unbounded.
-	if headFallback {
-		conn.SetReadDeadline(time.Time{})
-	}
-
-	// Read body based on headers
-	return c.readBody(reader, response, headers, reusable)
-}
-
-func (c *Client) readLine(r *bufio.Reader) (string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		return "", err
-	}
-	if len(line) >= 2 && line[len(line)-2:] == "\r\n" {
-		return line[:len(line)-2], nil
-	}
-	return strings.TrimRight(line, "\n"), nil
 }
 
 func (c *Client) parseStatusLine(statusLine string, response *Response) error {
 	parts := strings.SplitN(statusLine, " ", 3)
-	if len(parts) < 2 {
+	if len(parts) < 2 || (parts[0] != "HTTP/1.1" && parts[0] != "HTTP/1.0") || len(parts[1]) != 3 {
 		return errors.NewProtocolError("invalid status line format", nil)
 	}
 
@@ -713,7 +884,7 @@ func (c *Client) parseStatusLine(statusLine string, response *Response) error {
 	}
 
 	code, err := strconv.Atoi(parts[1])
-	if err != nil {
+	if err != nil || code < 100 || code > 999 {
 		return errors.NewProtocolError("invalid status code", err)
 	}
 
@@ -721,114 +892,186 @@ func (c *Client) parseStatusLine(statusLine string, response *Response) error {
 	return nil
 }
 
-func (c *Client) readHeaders(reader *bufio.Reader, raw *buffer.Buffer) (map[string][]string, error) {
+func (c *Client) readHeaders(reader *bufio.Reader, raw *buffer.Buffer, headerLimit int, trailers bool) (map[string][]string, error) {
 	headers := make(map[string][]string)
 	total := 0
-	var lastKey string
-
+	var key string
+	var value strings.Builder
+	storeField := func() {
+		if key != "" {
+			headers[key] = append(headers[key], strings.Trim(value.String(), " \t"))
+			value.Reset()
+			key = ""
+		}
+	}
 	for {
-		line, err := reader.ReadString('\n')
+		start := raw.Size()
+		line, err := readWireLine(reader, raw, headerLimit-total, trailers)
 		if err != nil {
-			return nil, errors.NewProtocolError("reading headers", err)
+			storeField()
+			return headers, err
 		}
-
-		total += len(line)
-		if total > maxHeaderBytes {
-			return nil, errors.NewProtocolError("headers exceed maximum size", nil)
+		total += int(raw.Size() - start)
+		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			if key == "" {
+				return headers, errors.NewProtocolError("HTTP header continuation without a field", nil)
+			}
+			if !httpguts.ValidHeaderFieldValue(line) {
+				return headers, errors.NewProtocolError("invalid HTTP header value", nil)
+			}
+			value.WriteByte(' ')
+			value.WriteString(strings.Trim(line, " \t"))
+			continue
 		}
-
-		if _, err := raw.Write([]byte(line)); err != nil {
-			return nil, err
-		}
-
-		if line == "\r\n" {
+		storeField()
+		if line == "" {
 			break
 		}
-
-		trimmed := strings.TrimRight(line, "\r\n")
-
-		// Handle header continuation (RFC 7230 Section 3.2.4)
-		if strings.HasPrefix(trimmed, " ") || strings.HasPrefix(trimmed, "\t") {
-			if lastKey == "" {
-				continue
-			}
-			idx := len(headers[lastKey]) - 1
-			// Preserve original whitespace for raw HTTP client behavior
-			headers[lastKey][idx] = headers[lastKey][idx] + strings.TrimSpace(trimmed)
-			continue
+		name, fieldValue, ok := strings.Cut(line, ":")
+		if !ok || !httpguts.ValidHeaderFieldName(name) {
+			return headers, errors.NewProtocolError("invalid HTTP header", nil)
 		}
-
-		// Parse header
-		parts := strings.SplitN(trimmed, ":", 2)
-		if len(parts) != 2 {
-			continue
+		if trailers && (!httpguts.ValidTrailerHeader(name) || strings.EqualFold(name, "Upgrade")) {
+			return headers, errors.NewProtocolError("forbidden HTTP trailer field", nil)
 		}
-
-		key := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(parts[0]))
-		value := strings.TrimSpace(parts[1])
-		headers[key] = append(headers[key], value)
-		lastKey = key
+		if !httpguts.ValidHeaderFieldValue(fieldValue) {
+			return headers, errors.NewProtocolError("invalid HTTP header value", nil)
+		}
+		key = textproto.CanonicalMIMEHeaderKey(name)
+		value.WriteString(strings.Trim(fieldValue, " \t"))
 	}
 
 	return headers, nil
 }
 
-func (c *Client) readBody(reader *bufio.Reader, response *Response, headers map[string][]string, reusable *bool) error {
+func (c *Client) readBody(ctx context.Context, reader *bufio.Reader, response *Response, headers map[string][]string, reusable *bool, opts *Options, headerLimit int) error {
 	statusCode := response.StatusCode
 	method := response.Method
 	transferEncoding := c.getHeaderValue(headers, "Transfer-Encoding")
-	contentLength := c.getHeaderValue(headers, "Content-Length")
-	connectionHeader := c.getHeaderValue(headers, "Connection")
 
-	// RFC 9110 Section 6.4.1: Responses that MUST NOT have a message body
-	// "All 1xx (Informational), 204 (No Content), and 304 (Not Modified) responses
-	// do not include content."
-	// "A response to a HEAD request is identical to a 200 (OK) response, except that
-	// it does not include content."
-	//
-	// IMPORTANT: As a RAW HTTP library (like Burp Suite), we need to handle:
-	// 1. RFC-compliant servers: Content-Length present but NO body → skip (prevent timeout)
-	// 2. RFC-violating servers: Body actually sent → capture it (catch violations)
-	//
-	// Strategy: PEEK at buffered data to detect if server actually sent a body
-	if method == "HEAD" ||
-		(statusCode >= 100 && statusCode < 200) || // 1xx Informational
-		statusCode == 204 || // No Content
-		statusCode == 304 { // Not Modified
-
-		// Check if there's actually buffered data available (peek without consuming)
-		if buffered := reader.Buffered(); buffered > 0 {
-			// Server sent data despite RFC saying not to
-			// This is an RFC violation, but we capture it anyway (raw HTTP library behavior)
-			// Fall through to normal body reading logic
-		} else {
-			// No buffered data = RFC-compliant server
-			// Skip body reading to prevent timeout on keep-alive connections
-			// (Server sent Content-Length for informational purposes only)
-			return nil
-		}
+	if statusCode == 101 || (method == "CONNECT" && statusCode/100 == 2) {
+		*reusable = false
+		return nil
 	}
-
+	if method == "HEAD" || statusCode == 204 || statusCode == 304 {
+		return nil
+	}
+	if len(headers["Transfer-Encoding"]) > 0 && len(headers["Content-Length"]) > 0 {
+		*reusable = false
+		return errors.NewProtocolError("ambiguous response framing", nil)
+	}
+	var dst io.Writer = io.MultiWriter(response.Raw, response.Body)
+	if opts.ResponseBodyWriter != nil {
+		dst = responseBodySink{ctx: ctx, capture: dst, writer: opts.ResponseBodyWriter, accepted: &response.BodyWriterBytes}
+	}
+	dst = responsebody.Limit(dst, opts.MaxResponseBodyBytes)
 	switch {
-	case strings.Contains(strings.ToLower(transferEncoding), "chunked"):
-		return c.readChunkedBody(reader, response.Body, response.Raw, response.Headers, reusable)
-	case contentLength != "":
-		length, err := strconv.ParseInt(strings.TrimSpace(contentLength), 10, 64)
+	case strings.EqualFold(transferEncoding, "chunked") && len(headers["Transfer-Encoding"]) == 1:
+		return c.readChunkedBody(reader, response, dst, headerLimit, opts.HTTP1MaxChunkLineBytes)
+	case len(headers["Transfer-Encoding"]) > 0:
+		*reusable = false
+		return errors.NewProtocolError(fmt.Sprintf("unsupported transfer encoding %q", transferEncoding), nil)
+	case len(headers["Content-Length"]) > 0:
+		contentLength, err := responsebody.ContentLength(headers["Content-Length"])
 		if err != nil {
-			return errors.NewProtocolError("invalid content-length", err)
+			err = responsebody.LengthError("invalid response content length", err)
+			if !opts.HTTP1CaptureMismatchedBody {
+				return err
+			}
+		} else {
+			length, parseErr := strconv.ParseUint(contentLength, 10, 63)
+			if parseErr != nil {
+				return responsebody.LengthError("invalid content-length", parseErr)
+			}
+			limit := opts.HTTP1MaxContentLength
+			if limit <= 0 {
+				limit = 1 << 40
+			}
+			if length > uint64(limit) {
+				return errors.NewProtocolError("content-length too large", nil)
+			}
+			if !opts.HTTP1CaptureMismatchedBody {
+				readErr := copyBodyBytes(reader, dst, int64(length))
+				if readErr == io.ErrUnexpectedEOF {
+					return stderrors.Join(readErr, responsebody.ErrLength)
+				}
+				return readErr
+			}
 		}
-		// Protect against negative or excessively large Content-Length
-		if length < 0 {
-			return errors.NewProtocolError("negative content-length not allowed", nil)
+		_, readErr := io.Copy(dst, reader)
+		if err == nil {
+			err = responsebody.LengthMismatch("HTTP/1", contentLength, response.Body.Size(), readErr == nil && ctx.Err() == nil)
 		}
-		// Reasonable limit: 1TB (can be adjusted based on needs)
-		if length > 1024*1024*1024*1024 {
-			return errors.NewProtocolError("content-length too large", nil)
+		if readErr != nil {
+			readErr = responseReadError("reading HTTP/1 response through connection close", errors.WithContextCause(ctx, readErr))
+			if err != nil {
+				return stderrors.Join(readErr, err)
+			}
+			return readErr
 		}
-		return c.readFixedBody(reader, length, response.Body, response.Raw, reusable)
+		return err
 	default:
-		return c.readUntilClose(reader, connectionHeader, response.Body, response.Raw, reusable)
+		*reusable = false
+		_, err := io.Copy(dst, reader)
+		return err
 	}
+}
+
+// Limit the application view to the payload and preserve destination errors.
+type responseBodySink struct {
+	ctx      context.Context
+	capture  io.Writer
+	writer   io.Writer
+	accepted *int64
+}
+
+func (s responseBodySink) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// Closing the socket does not discard payload already in the HTTP reader.
+	if err := s.ctx.Err(); err != nil {
+		return 0, errors.WithContextCause(s.ctx, err)
+	}
+	if n, err := s.capture.Write(p); err != nil {
+		return n, err
+	}
+	n, err := s.writer.Write(p[:len(p):len(p)])
+	if n < 0 || n > len(p) {
+		n = 0
+		err = stderrors.Join(io.ErrShortWrite, err)
+	}
+	*s.accepted += int64(n)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, errors.NewIOError("writing HTTP/1 response body", err)
+	}
+	return n, nil
+}
+
+// A fixed-length body or chunk is incomplete if the peer closes early.
+func copyBodyBytes(reader *bufio.Reader, dst io.Writer, length int64) error {
+	if length == 0 {
+		return nil
+	}
+	if length <= int64(reader.Buffered()) {
+		// The whole payload is buffered. Leave the following chunk or response
+		// in place and avoid allocating a copy buffer for this chunk.
+		data, _ := reader.Peek(int(length))
+		n, err := dst.Write(data[:len(data):len(data)])
+		reader.Discard(len(data))
+		if err == nil && n != len(data) {
+			return io.ErrShortWrite
+		}
+		return err
+	}
+	n, err := io.Copy(dst, io.LimitReader(reader, length))
+	if err == nil && n != length {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func (c *Client) getHeaderValue(headers map[string][]string, key string) string {
@@ -841,180 +1084,28 @@ func (c *Client) getHeaderValue(headers map[string][]string, key string) string 
 	return ""
 }
 
-func (c *Client) readChunkedBody(r *bufio.Reader, dst, raw *buffer.Buffer, headers map[string][]string, reusable *bool) error {
-	tp := textproto.NewReader(r)
-	// acceptTruncated reports whether a read error after we already received chunk
-	// data should be treated as a truncated-but-usable body rather than a hard
-	// failure. Servers/proxies that RST right after the last data chunk (before the
-	// terminating 0-length chunk) otherwise cause the whole received body to be
-	// discarded and the request to be retried (a duplicate-send hazard for POST).
-	acceptTruncated := func(err error) bool {
-		if dst.Size() == 0 {
-			return false
-		}
-		return err == io.EOF || err == io.ErrUnexpectedEOF || isStaleConnectionError(err)
+func (c *Client) readChunkedBody(r *bufio.Reader, resp *Response, dst io.Writer, headerLimit, chunkLimit int) error {
+	if chunkLimit <= 0 {
+		chunkLimit = maxHeaderBytes
 	}
 	for {
-		line, err := tp.ReadLine()
+		line, err := readWireLine(r, resp.Raw, chunkLimit, true)
 		if err != nil {
-			if acceptTruncated(err) {
-				*reusable = false
-				return nil
-			}
-			return errors.NewProtocolError("reading chunk size", err)
-		}
-
-		if _, err := raw.Write([]byte(line + "\r\n")); err != nil {
 			return err
 		}
-
-		size, err := strconv.ParseInt(strings.TrimSpace(strings.Split(line, ";")[0]), 16, 64)
+		size, err := parseChunkSize(line)
 		if err != nil {
-			return errors.NewProtocolError("invalid chunk size", err)
+			return err
 		}
-
 		if size == 0 {
-			break
+			resp.Trailers, err = c.readHeaders(r, resp.Raw, headerLimit, true)
+			return err
 		}
-
-		if _, err := io.CopyN(io.MultiWriter(dst, raw), tp.R, size); err != nil {
-			if acceptTruncated(err) {
-				*reusable = false
-				return nil
-			}
-			return errors.NewIOError("reading chunk body", err)
+		if err := copyBodyBytes(r, dst, size); err != nil {
+			return err
 		}
-
-		crlf := make([]byte, 2)
-		if _, err := io.ReadFull(tp.R, crlf); err != nil {
-			if acceptTruncated(err) {
-				*reusable = false
-				return nil
-			}
-			return errors.NewIOError("reading chunk CRLF", err)
-		}
-
-		if _, err := raw.Write(crlf); err != nil {
+		if err := readChunkDelimiter(r, resp.Raw); err != nil {
 			return err
 		}
 	}
-
-	// Read trailers
-	for {
-		line, err := tp.ReadLine()
-		if err != nil {
-			return errors.NewProtocolError("reading chunk trailer", err)
-		}
-
-		if _, err := raw.Write([]byte(line + "\r\n")); err != nil {
-			return err
-		}
-
-		if line == "" {
-			break
-		}
-
-		// Parse trailer header and add to headers map
-		if parts := strings.SplitN(line, ":", 2); len(parts) == 2 {
-			key := textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(parts[0]))
-			value := strings.TrimSpace(parts[1])
-			headers[key] = append(headers[key], value)
-		}
-	}
-
-	return nil
-}
-
-func (c *Client) readFixedBody(r *bufio.Reader, length int64, dst, raw *buffer.Buffer, reusable *bool) error {
-	if length <= 0 {
-		return nil
-	}
-
-	_, err := io.CopyN(io.MultiWriter(dst, raw), r, length)
-	if err != nil {
-		// As a RAW HTTP library, we need to handle Content-Length mismatches gracefully
-		// Some servers send incorrect Content-Length headers (RFC violation)
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			// Server sent less data than Content-Length indicated.
-			// We accept the partial read (raw HTTP behavior) but the socket is now
-			// in an ambiguous/half-drained state: it MUST NOT be returned to the pool,
-			// or the next request would read leftover bytes as its status line.
-			*reusable = false
-			return nil
-		}
-		return errors.NewIOError("reading fixed body", err)
-	}
-
-	// Check if there's more data available than Content-Length specified
-	// This is another common RFC violation (Content-Length too small)
-	if buffered := r.Buffered(); buffered > 0 {
-		// Either a pipelined next response ("HTTP/...") or extra body bytes. In both
-		// cases the framing is ambiguous for a raw client, so do not reuse the socket;
-		// we cannot guarantee the read position aligns with the next response.
-		*reusable = false
-	}
-
-	return nil
-}
-
-func (c *Client) readUntilClose(r *bufio.Reader, connectionHeader string, dst, raw *buffer.Buffer, reusable *bool) error {
-	// A response framed by connection close consumes the connection: once we read to
-	// EOF the socket is dead by definition, so it must never be returned to the pool.
-	_ = connectionHeader
-	*reusable = false
-
-	_, err := io.Copy(io.MultiWriter(dst, raw), r)
-	if err != nil && err != io.EOF {
-		// A close-delimited body is complete precisely when the connection ends, so
-		// an RST/ECONNRESET at the end is equivalent to a clean FIN for framing: keep
-		// the bytes we received instead of discarding them (curl does the same).
-		if isStaleConnectionError(err) || err == io.ErrUnexpectedEOF {
-			return nil
-		}
-		return errors.NewIOError("reading until close", err)
-	}
-
-	return nil
-}
-
-// isStaleConnectionError checks if an error indicates a stale/dead connection.
-// These errors occur when the server closed the connection but we tried to reuse it.
-// v2.1.1+: Used for automatic retry on stale connections.
-func isStaleConnectionError(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	// Check for broken pipe (EPIPE) - write to closed connection
-	if stderrors.Is(err, syscall.EPIPE) {
-		return true
-	}
-
-	// Check for connection reset by peer (ECONNRESET)
-	if stderrors.Is(err, syscall.ECONNRESET) {
-		return true
-	}
-
-	// Check for "use of closed network connection"
-	if stderrors.Is(err, net.ErrClosed) {
-		return true
-	}
-
-	// Also check error message for common patterns
-	errStr := err.Error()
-	stalePatterns := []string{
-		"broken pipe",
-		"connection reset by peer",
-		"use of closed network connection",
-		"forcibly closed",
-		"connection was aborted",
-	}
-
-	for _, pattern := range stalePatterns {
-		if strings.Contains(strings.ToLower(errStr), pattern) {
-			return true
-		}
-	}
-
-	return false
 }

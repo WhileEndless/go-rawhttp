@@ -1,78 +1,64 @@
 //go:build ignore
-// +build ignore
 
+// Run with go run examples/https_post.go.
 package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log"
-	"time"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 
-	"github.com/WhileEndless/go-rawhttp"
+	raw "github.com/WhileEndless/go-rawhttp"
 )
 
 func main() {
-	fmt.Println("=== HTTPS POST Request Example ===")
-
-	// Create a new sender
-	sender := rawhttp.NewSender()
-
-	// JSON payload
-	jsonData := `{"name": "go-rawhttp", "version": "2.0", "type": "HTTP client library"}`
-
-	// Prepare raw HTTPS POST request
-	request := fmt.Sprintf(
-		"POST /post HTTP/1.1\r\n"+
-			"Host: httpbin.org\r\n"+
-			"Content-Type: application/json\r\n"+
-			"Content-Length: %d\r\n"+
-			"User-Agent: go-rawhttp/2.0\r\n"+
-			"Accept: application/json\r\n"+
-			"Connection: close\r\n\r\n"+
-			"%s",
-		len(jsonData), jsonData)
-
-	// Configure HTTPS options
-	opts := rawhttp.Options{
-		Scheme:       "https",
-		Host:         "httpbin.org",
-		Port:         443,
-		ConnTimeout:  15 * time.Second,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		BodyMemLimit: 1024 * 1024, // 1MB memory limit
+	if err := run(); err != nil {
+		log.Fatal(err)
 	}
+}
 
-	fmt.Printf("Sending POST request to https://%s:%d\n", opts.Host, opts.Port)
+func run() error {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.Copy(w, r.Body)
+	}))
+	defer server.Close()
 
-	// Send request
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	addr := server.Listener.Addr().(*net.TCPAddr)
+	opts := raw.DefaultOptions("https", addr.IP.String(), addr.Port)
+	opts.TLSConfig = &tls.Config{RootCAs: roots}
+	opts.BodyMemLimit = 16 // Spill the example response to disk.
+	payload := `{"message":"Merhaba dünya"}`
+	request := fmt.Sprintf("POST /echo HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", addr, len(payload), payload)
+
+	sender := raw.NewSender()
+	defer sender.Close()
 	resp, err := sender.Do(context.Background(), []byte(request), opts)
-	if err != nil {
-		log.Fatalf("Request failed: %v", err)
+	if resp != nil {
+		defer resp.Close()
 	}
-	defer resp.Body.Close()
-	defer resp.Raw.Close()
-
-	// Print response information
-	fmt.Printf("✅ Request completed successfully\n")
-	fmt.Printf("Status: %s\n", resp.StatusLine)
-	fmt.Printf("Body Size: %d bytes\n", resp.BodyBytes)
-	fmt.Printf("Connection Time: %v\n", resp.Timings.GetConnectionTime())
-	fmt.Printf("Server Time: %v\n", resp.Timings.GetServerTime())
-
-	// Read response body
+	if err != nil {
+		return err
+	}
+	fmt.Println(resp.StatusLine)
+	fmt.Printf("Body: %d bytes, stored on disk: %t\n", resp.BodyBytes, resp.Body.IsSpilled())
 	reader, err := resp.Body.Reader()
 	if err != nil {
-		log.Fatalf("Failed to get body reader: %v", err)
+		return err
 	}
 	defer reader.Close()
-
-	bodyData, err := io.ReadAll(reader)
-	if err != nil {
-		log.Fatalf("Failed to read body: %v", err)
+	if _, err := io.Copy(os.Stdout, reader); err != nil {
+		return err
 	}
-
-	fmt.Printf("Response Body:\n%s\n", bodyData)
+	fmt.Println()
+	return nil
 }

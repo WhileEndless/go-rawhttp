@@ -304,7 +304,7 @@ func TestParseProxyURL_Errors(t *testing.T) {
 		{
 			name:    "Unsupported scheme",
 			url:     "ftp://proxy.example.com:8080",
-			wantErr: "unsupported proxy scheme: ftp",
+			wantErr: "unsupported proxy scheme",
 		},
 		{
 			name:    "No host",
@@ -333,6 +333,22 @@ func TestParseProxyURL_Errors(t *testing.T) {
 				t.Errorf("ParseProxyURL() error = %v, want error containing %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseProxyURL_NormalizedHost(t *testing.T) {
+	for _, tc := range []struct {
+		input, host string
+		port        int
+	}{
+		{"https://[::1]", "::1", 443},
+		{"socks5://[fe80::1%25fixture]:1090", "fe80::1%fixture", 1090},
+		{"http://bücher.example", "xn--bcher-kva.example", 8080},
+	} {
+		proxy, err := client.ParseProxyURL(tc.input)
+		if err != nil || proxy == nil || proxy.Host != tc.host || proxy.Port != tc.port {
+			t.Errorf("ParseProxyURL(%q) = %v, error %v", tc.input, proxy, err)
+		}
 	}
 }
 

@@ -3,9 +3,13 @@ package integration
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,8 +156,8 @@ func TestFixedBody_ShortRead_ConnectionNotPooled(t *testing.T) {
 	sender := rawhttp.NewSender()
 	opts := newSenderOpts(addr)
 	resp, err := sender.Do(context.Background(), []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), opts)
-	if err != nil {
-		t.Fatalf("expected partial body without error, got: %v", err)
+	if !errors.Is(err, rawhttp.ErrIncomplete) {
+		t.Fatalf("expected incomplete response, got: %v", err)
 	}
 	defer resp.Body.Close()
 	defer resp.Raw.Close()
@@ -403,5 +407,52 @@ func TestEOF_FreshConn_NotRetried(t *testing.T) {
 	_, err := sender.Do(context.Background(), []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), opts)
 	if err == nil {
 		t.Fatal("expected an error for EOF on a fresh connection, got nil")
+	}
+}
+
+func TestPooledRequestReplayPolicy(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disableRetry=%t", disabled), func(t *testing.T) {
+			var attempts atomic.Int32
+			warmAddr := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/warm" {
+					warmAddr <- r.RemoteAddr
+				} else if attempts.Add(1) == 1 {
+					if r.RemoteAddr != <-warmAddr {
+						t.Error("first attempt did not reuse warm connection")
+					}
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					conn.Close()
+					return
+				}
+				fmt.Fprint(w, "ok")
+			}))
+			defer server.Close()
+			opts := newSenderOpts(server.Listener.Addr().(*net.TCPAddr))
+			opts.DisableStaleRetry = disabled
+			sender := rawhttp.NewSender()
+			defer sender.Close()
+			resp, err := sender.Do(context.Background(), []byte("GET /warm HTTP/1.1\r\nHost: localhost\r\n\r\n"), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Close()
+			resp, err = sender.Do(context.Background(), []byte("GET /once HTTP/1.1\r\nHost: localhost\r\n\r\n"), opts)
+			if resp != nil {
+				defer resp.Close()
+			}
+			if disabled {
+				if err == nil || resp != nil || attempts.Load() != 1 {
+					t.Fatalf("response=%v err=%v attempts=%d", resp != nil, err, attempts.Load())
+				}
+			} else if err != nil || resp == nil || resp.StatusCode != 200 || attempts.Load() != 2 {
+				t.Fatalf("response=%v err=%v attempts=%d", resp != nil, err, attempts.Load())
+			}
+		})
 	}
 }

@@ -53,3 +53,12 @@ Primitives are also exported: `Beautify`, `Highlight`, `DetectLang`,
 
 `chroma/v2` (highlight), `esbuild` (JS/CSS reformat), `go-xmlfmt` (XML),
 `gohtml` (HTML), `andybalholm/brotli` (br), `golang.org/x/text` (charset).
+
+Automatic decoding accepts up to eight compression layers. Empty entries
+and identity do not count. Beyond this depth the streaming decoder returns
+a read error before consuming input and the buffered renderer preserves the
+encoded bytes. Unknown codings preserve the original input.
+
+For buffered decoding, the size limit applies to each decoded layer.
+An exact fit is accepted. If a layer exceeds the limit or fails integrity
+checks, Decompress returns the original encoded input in full.

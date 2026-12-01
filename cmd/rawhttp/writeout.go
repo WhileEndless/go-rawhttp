@@ -12,10 +12,9 @@ import (
 
 // writeOut expands a curl-compatible -w format string and prints it to stdout.
 // Supported variables map onto the library's Response metadata and Timings.
-func writeOut(format string, res *result, cfg *Config) {
+func writeOut(format string, res *result, cfg *Config) error {
 	resp := res.resp
 	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
 
 	for i := 0; i < len(format); i++ {
 		c := format[i]
@@ -56,6 +55,7 @@ func writeOut(format string, res *result, cfg *Config) {
 			out.WriteByte(c)
 		}
 	}
+	return out.Flush()
 }
 
 // writeOutVar resolves a single %{name} variable.

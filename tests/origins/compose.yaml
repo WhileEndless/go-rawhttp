@@ -1,0 +1,24 @@
+services:
+  apache:
+    image: php:apache
+    command:
+      - sh
+      - -ec
+      - |
+        a2dismod php mpm_prefork
+        a2enmod mpm_event http2 headers ssl
+        exec apache2-foreground
+    ports:
+      - "127.0.0.1::80"
+      - "127.0.0.1::443"
+    volumes:
+      - ./apache-protocols.conf:/etc/apache2/conf-enabled/protocols.conf:ro
+      - ./range.txt:/var/www/html/range.txt:ro
+      - "${RAWHTTP_ORIGIN_TLS_DIR:?Run tests/origins/verify.sh}:/run/origin-tls:ro"
+  tomcat:
+    image: tomcat:10.1-jre17
+    ports:
+      - "127.0.0.1::8080"
+    volumes:
+      - ./tomcat-server.xml:/usr/local/tomcat/conf/server.xml:ro
+      - ./range.txt:/usr/local/tomcat/webapps/ROOT/range.txt:ro

@@ -8,10 +8,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"syscall"
@@ -154,10 +156,8 @@ func TestClientPartialBodyError(t *testing.T) {
 		WriteTimeout: time.Second,
 	})
 
-	// As of v1.1.4, the library gracefully handles Content-Length mismatches
-	// (RFC violations) by accepting partial reads without error
-	if err != nil {
-		t.Fatalf("expected no error for partial body (v1.1.4+), got: %v", err)
+	if !errors.Is(err, rawhttp.ErrIncomplete) || resp == nil || !resp.Incomplete {
+		t.Fatalf("expected partial response, got %v", err)
 	}
 
 	if resp == nil {
@@ -377,9 +377,8 @@ func TestRFC9110_HEADRequest_WithBody_RFCViolation(t *testing.T) {
 	defer resp.Body.Close()
 	defer resp.Raw.Close()
 
-	// Should capture the RFC violation body
-	if resp.BodyBytes != int64(len(bodyContent)) {
-		t.Errorf("expected body size %d (RFC violation captured), got %d", len(bodyContent), resp.BodyBytes)
+	if resp.BodyBytes != 0 {
+		t.Fatalf("HEAD had a parsed body: %d", resp.BodyBytes)
 	}
 }
 
@@ -550,8 +549,8 @@ func TestRFC9110_1xxInformational_NoBody_NoTimeout(t *testing.T) {
 	})
 	elapsed := time.Since(start)
 
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if !errors.Is(err, rawhttp.ErrIncomplete) || resp == nil {
+		t.Fatalf("expected incomplete exchange: %v", err)
 	}
 	defer resp.Body.Close()
 	defer resp.Raw.Close()
@@ -560,7 +559,7 @@ func TestRFC9110_1xxInformational_NoBody_NoTimeout(t *testing.T) {
 		t.Errorf("1xx response took %v, expected < 1s", elapsed)
 	}
 
-	if resp.StatusCode != 100 {
+	if resp.StatusCode != 0 || len(resp.Informational) != 1 || resp.Informational[0].StatusCode != 100 {
 		t.Errorf("expected status 100, got %d", resp.StatusCode)
 	}
 
@@ -618,7 +617,7 @@ func startTLSServer(t *testing.T, handler http.Handler) (*net.TCPAddr, func()) {
 	return addr, shutdown
 }
 
-func generateSelfSigned() (tls.Certificate, error) {
+func generateSelfSigned(names ...string) (tls.Certificate, error) {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return tls.Certificate{}, err
@@ -627,7 +626,7 @@ func generateSelfSigned() (tls.Certificate, error) {
 		SerialNumber:          big.NewInt(time.Now().UnixNano()),
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(24 * time.Hour),
-		DNSNames:              []string{"localhost"},
+		DNSNames:              append([]string{"localhost"}, names...),
 		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -640,4 +639,52 @@ func generateSelfSigned() (tls.Certificate, error) {
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
 	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+func TestTTFBExcludesDelayedResponseCompletion(t *testing.T) {
+	const delay = 150 * time.Millisecond
+	for _, proto := range []string{"http/1.1", "http/2"} {
+		t.Run(proto, func(t *testing.T) {
+			origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor == 1 {
+					conn, rw, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer conn.Close()
+					rw.WriteString("H")
+					rw.Flush()
+					time.Sleep(delay)
+					rw.WriteString("TTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+					rw.Flush()
+					return
+				}
+				w.WriteHeader(http.StatusEarlyHints)
+				time.Sleep(delay)
+				fmt.Fprint(w, "ok")
+			}))
+			origin.EnableHTTP2 = true
+			origin.StartTLS()
+			defer origin.Close()
+			addr := origin.Listener.Addr().(*net.TCPAddr)
+			opts := rawhttp.DefaultOptions("https", addr.IP.String(), addr.Port)
+			roots := x509.NewCertPool()
+			roots.AddCert(origin.Certificate())
+			opts.TLSConfig = &tls.Config{RootCAs: roots}
+			opts.Protocol = proto
+			s := rawhttp.NewSender()
+			defer s.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			resp, err := s.Do(ctx, []byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Close()
+			if string(resp.Body.Bytes()) != "ok" || resp.Timings.TTFB <= 0 || resp.Timings.TotalTime-resp.Timings.TTFB < delay/2 {
+				t.Fatalf("body %q, timings %+v", resp.Body.Bytes(), resp.Timings)
+			}
+		})
+	}
 }

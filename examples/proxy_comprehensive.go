@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Package main demonstrates comprehensive proxy support in go-rawhttp v2.0.0
 //
 // This example showcases:

@@ -4,9 +4,14 @@
 package rawhttp
 
 import (
+	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/WhileEndless/go-rawhttp/pkg/buffer"
@@ -15,10 +20,11 @@ import (
 	"github.com/WhileEndless/go-rawhttp/pkg/http2"
 	"github.com/WhileEndless/go-rawhttp/pkg/timing"
 	"github.com/WhileEndless/go-rawhttp/pkg/transport"
+	xhttp2 "golang.org/x/net/http2"
 )
 
 // Version is the current version of the rawhttp library
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 // GetVersion returns the current version of the library
 func GetVersion() string {
@@ -45,8 +51,11 @@ type (
 	// TransportError is an alias for Error (transport error naming convention).
 	TransportError = errors.TransportError
 
-	// HTTP2Settings contains HTTP/2 specific configuration
+	// HTTP2Settings aliases the low-level HTTP/2 client options.
 	HTTP2Settings = http2.Options
+
+	// HTTP2TransportSettings configures Options.HTTP2Settings on a Sender.
+	HTTP2TransportSettings = client.HTTP2Settings
 
 	// PoolStats provides connection pool statistics
 	PoolStats = transport.PoolStats
@@ -62,6 +71,8 @@ type (
 
 	// ProxyError represents a proxy-specific error (v2.0.0+)
 	ProxyError = errors.ProxyError
+	// ProxyConnectStatusError contains the status from a rejected HTTP CONNECT.
+	ProxyConnectStatusError = errors.ProxyConnectStatusError
 )
 
 // Re-export error types for convenience
@@ -78,13 +89,33 @@ const (
 
 // Sender implements raw HTTP transport for both HTTP/1.1 and HTTP/2.
 type Sender struct {
+	lifetime    context.Context
+	shutdown    context.CancelFunc
+	closeOnce   sync.Once
+	closeErr    error
 	client      *client.Client
 	http2Client *http2.Client
 }
 
+// DefaultHTTP2TransportSettings returns fresh Sender settings with the same
+// advertised limits as a nil Options.HTTP2Settings.
+func DefaultHTTP2TransportSettings() *HTTP2TransportSettings {
+	opts := http2.DefaultOptions()
+	return &HTTP2TransportSettings{
+		MaxConcurrentStreams: opts.MaxConcurrentStreams,
+		InitialWindowSize:    opts.InitialWindowSize,
+		MaxFrameSize:         opts.MaxFrameSize,
+		MaxHeaderListSize:    opts.MaxHeaderListSize,
+		HeaderTableSize:      opts.HeaderTableSize,
+		DisableServerPush:    opts.DisableServerPush,
+		EnableCompression:    opts.EnableCompression,
+	}
+}
+
 // NewSender returns a new Sender instance with HTTP/1.1 and HTTP/2 support.
 func NewSender() *Sender {
-	return &Sender{
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Sender{lifetime: ctx, shutdown: cancel,
 		client:      client.New(),
 		http2Client: http2.NewClient(nil),
 	}
@@ -101,7 +132,8 @@ func NewSender() *Sender {
 //	    MaxIdleTime:         90 * time.Second,
 //	})
 func NewSenderWithPoolConfig(config PoolConfig) *Sender {
-	return &Sender{
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Sender{lifetime: ctx, shutdown: cancel,
 		client:      client.NewWithPoolConfig(config),
 		http2Client: http2.NewClient(nil),
 	}
@@ -119,9 +151,15 @@ func (s *Sender) PoolStats() PoolStats {
 	return s.client.PoolStats()
 }
 
+// HTTP2PoolStats returns a snapshot of the HTTP/2 connections pooled by Do.
+func (s *Sender) HTTP2PoolStats() *http2.ConnectionPoolStats {
+	return s.http2Client.GetPoolStats()
+}
+
 // ParseProxyURL is a convenience function that parses a proxy URL string
 // into a ProxyConfig struct. This helper simplifies proxy configuration
-// while still allowing access to advanced ProxyConfig features.
+// while still allowing access to advanced ProxyConfig features. Invalid input
+// returns nil. Use ParseProxyURLChecked when the proxy is required.
 //
 // Supported formats:
 //   - http://host:port
@@ -151,26 +189,40 @@ func (s *Sender) PoolStats() PoolStats {
 //	    ProxyHeaders: map[string]string{"X-Custom": "value"},
 //	}
 func ParseProxyURL(proxyURL string) *ProxyConfig {
-	cfg, err := client.ParseProxyURL(proxyURL)
-	if err != nil {
-		// Return nil on error to maintain backward compatibility
-		// Users can check for nil before using
-		return nil
-	}
+	cfg, _ := ParseProxyURLChecked(proxyURL)
 	return cfg
+}
+
+// ParseProxyURLChecked returns a validation error when proxyURL cannot be
+// used. Error messages omit the input, which can contain credentials.
+func ParseProxyURLChecked(proxyURL string) (*ProxyConfig, error) {
+	return client.ParseProxyURL(proxyURL)
 }
 
 // Do executes the HTTP request using raw sockets.
 // Automatically detects protocol from request or options.
 func (s *Sender) Do(ctx context.Context, req []byte, opts Options) (*Response, error) {
+	if s.lifetime.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	ctx, release := s.requestContext(ctx)
+	defer release()
 	// Detect protocol from request line or options
 	protocol := s.detectProtocol(req, opts)
+	switch protocol {
+	case "http/1.0", "http/1.1", "http/2":
+	default:
+		return nil, errors.NewValidationError(fmt.Sprintf("unsupported HTTP protocol %q", opts.Protocol))
+	}
 	protocolExplicit := opts.Protocol != ""
 
 	if protocol == "http/2" {
 		// Convert client.Options to http2.Options
 		http2Opts := s.convertToHTTP2Options(opts)
 		http2Opts.ProtocolExplicit = protocolExplicit
+		body, rawBuf := buffer.NewResponseBuffers(opts.BodyMemLimit)
+		store := http2BodyStore{Buffer: body, omitRaw: opts.OmitHTTP2Raw, writer: opts.ResponseBodyWriter}
+		http2Opts.ResponseBodyWriter = &store
 
 		// Stale-connection retry loop (v2.2.0+), mirroring the HTTP/1.1 client.
 		// When a reused HTTP/2 connection fails with a stale/closed error (server
@@ -185,7 +237,27 @@ func (s *Sender) Do(ctx context.Context, req []byte, opts Options) (*Response, e
 			if err == nil {
 				break
 			}
-			if attempt < maxH2Retries && http2Opts.ReuseConnection && http2.IsStaleConnError(err) {
+			if resp != nil {
+				response, storeErr := s.convertHTTP2Response(resp, &store, rawBuf)
+				if resp.Incomplete {
+					response.Incomplete = true
+					err = stderrors.Join(ErrIncomplete, err)
+				}
+				return response, stderrors.Join(err, storeErr)
+			}
+			// A TLS handshake failure precedes HTTP/2 framing. Its cause may
+			// contain arbitrary text from the caller's certificate verifier.
+			if errors.GetErrorType(err) == errors.ErrorTypeTLS {
+				return nil, err
+			}
+			method, _, _ := bytes.Cut(req, []byte(" "))
+			safe := string(method) == "GET" || string(method) == "HEAD" || string(method) == "OPTIONS" || string(method) == "TRACE"
+			if safe && ctx.Err() == nil && attempt < maxH2Retries && opts.RetryH2CUpgradeWithPriorKnowledge &&
+				opts.Scheme == "http" && !http2Opts.HTTP2PriorKnowledge && rejectedH2CUpgradeStream(err) {
+				http2Opts.HTTP2PriorKnowledge = true
+				continue
+			}
+			if safe && ctx.Err() == nil && attempt < maxH2Retries && !opts.DisableStaleRetry && http2Opts.ReuseConnection && http2.IsStaleConnError(err) {
 				continue
 			}
 			// DEF-16 (v2.1.4+): Enhanced protocol fallback logic
@@ -193,55 +265,67 @@ func (s *Sender) Do(ctx context.Context, req []byte, opts Options) (*Response, e
 			//   1. Protocol was auto-detected (not explicit) - always fallback
 			//   2. Protocol was explicit BUT EnableProtocolFallback is true
 			shouldFallback := !protocolExplicit || opts.EnableProtocolFallback
-			if shouldFallback && s.shouldFallbackToHTTP1(err) {
-				return s.client.Do(ctx, req, opts)
+			if shouldFallback && ctx.Err() == nil && shouldFallbackToHTTP1(err) && (safe || stderrors.Is(err, http2.ErrUpgradeDeclined) || stderrors.Is(err, ErrHTTP2NotNegotiated)) {
+				return s.client.Do(ctx, http1FallbackRequest(req), opts)
 			}
 			return nil, err
 		}
 
 		// Convert HTTP/2 response to common Response format
-		return s.convertHTTP2Response(resp), nil
+		return s.convertHTTP2Response(resp, &store, rawBuf)
 	}
 
 	// Use HTTP/1.1 client (default)
 	return s.client.Do(ctx, req, opts)
 }
 
-// shouldFallbackToHTTP1 determines if an error warrants protocol fallback (DEF-16).
-// Returns true for protocol-level incompatibility errors, false for network/other errors.
-func (s *Sender) shouldFallbackToHTTP1(err error) bool {
-	if err == nil {
-		return false
+// Convert the HTTP/2 input notation when sending the request on HTTP/1.1.
+func http1FallbackRequest(req []byte) []byte {
+	line, _, _ := bytes.Cut(req, []byte("\n"))
+	fields := bytes.Fields(line)
+	if len(fields) != 3 || !isHTTP2Version(fields[2]) {
+		return req
+	}
+	offset := bytes.LastIndex(line, fields[2])
+	const version = "HTTP/1.1"
+	wire := make([]byte, 0, len(req)-len(fields[2])+len(version))
+	wire = append(wire, req[:offset]...)
+	wire = append(wire, version...)
+	return append(wire, req[offset+len(fields[2]):]...)
+}
+
+func isHTTP2Version(version []byte) bool {
+	return string(version) == "HTTP/2" || string(version) == "HTTP/2.0"
+}
+
+func rejectedH2CUpgradeStream(err error) bool {
+	var goAway xhttp2.GoAwayError
+	var reset xhttp2.StreamError
+	var connErr xhttp2.ConnectionError
+	return !stderrors.As(err, &reset) && !stderrors.As(err, &connErr) &&
+		stderrors.As(err, &goAway) && goAway.ErrCode == xhttp2.ErrCodeNo && goAway.LastStreamID == 1
+}
+
+// shouldFallbackToHTTP1 uses protocol signals independent of diagnostic text.
+func shouldFallbackToHTTP1(err error) bool {
+	var reset xhttp2.StreamError
+	var connectionCode xhttp2.ConnectionError
+	if stderrors.As(err, &reset) {
+		return reset.Code == xhttp2.ErrCodeHTTP11Required
+	}
+	if stderrors.As(err, &connectionCode) {
+		return xhttp2.ErrCode(connectionCode) == xhttp2.ErrCodeHTTP11Required
 	}
 
-	errStr := err.Error()
-
-	// ALPN negotiation failure (HTTPS) - server doesn't advertise h2
-	if strings.Contains(errStr, "does not support HTTP/2") {
-		return true
+	var goAway xhttp2.GoAwayError
+	if stderrors.As(err, &goAway) {
+		return goAway.ErrCode == xhttp2.ErrCodeNo || goAway.ErrCode == xhttp2.ErrCodeHTTP11Required
 	}
-
-	// H2C upgrade failure (HTTP cleartext)
-	if strings.Contains(errStr, "H2C upgrade failed") {
-		return true
+	var alpn *errors.HTTP2NegotiationError
+	if stderrors.As(err, &alpn) {
+		return transport.IsHTTP1ALPN(alpn.Selected)
 	}
-
-	// HTTP/2 connection preface failure
-	if strings.Contains(errStr, "connection preface") {
-		return true
-	}
-
-	// GOAWAY with NO_ERROR - server gracefully rejecting HTTP/2
-	if strings.Contains(errStr, "GOAWAY") && strings.Contains(errStr, "NO_ERROR") {
-		return true
-	}
-
-	// Protocol error indicating HTTP/2 not supported
-	if strings.Contains(errStr, "protocol error") && strings.Contains(errStr, "HTTP/2") {
-		return true
-	}
-
-	return false
+	return stderrors.Is(err, http2.ErrUpgradeDeclined)
 }
 
 // detectProtocol determines whether to use HTTP/1.1 or HTTP/2
@@ -260,7 +344,7 @@ func (s *Sender) detectProtocol(req []byte, opts Options) string {
 
 	// If TLSConfig.NextProtos is explicitly set without "h2", prefer HTTP/1.1
 	// This respects user's intention to avoid HTTP/2
-	if opts.TLSConfig != nil && len(opts.TLSConfig.NextProtos) > 0 {
+	if opts.TLSConfig != nil && opts.TLSConfig.NextProtos != nil {
 		hasH2 := false
 		for _, proto := range opts.TLSConfig.NextProtos {
 			if proto == "h2" {
@@ -275,8 +359,9 @@ func (s *Sender) detectProtocol(req []byte, opts Options) string {
 	}
 
 	// Check request line for HTTP/2 indicator
-	reqStr := string(req)
-	if strings.Contains(reqStr, "HTTP/2") {
+	line, _, _ := bytes.Cut(req, []byte("\n"))
+	fields := bytes.Fields(line)
+	if len(fields) == 3 && isHTTP2Version(fields[2]) {
 		return "http/2"
 	}
 
@@ -312,8 +397,18 @@ func (s *Sender) convertToHTTP2Options(opts Options) *http2.Options {
 
 	// Always override TLS settings from main options
 	// This ensures TLS configuration is passed through to HTTP/2
+	h2opts.MaxInformationalResponses = opts.MaxInformationalResponses
+	h2opts.MaxResponseBodyBytes = opts.MaxResponseBodyBytes
+	h2opts.CaptureMismatchedBody = opts.HTTP2CaptureMismatchedBody
+	h2opts.DiscardResponseFrames = true
 	h2opts.InsecureTLS = opts.InsecureTLS
 	h2opts.TLSConfig = opts.TLSConfig
+	h2opts.HTTP2PriorKnowledge = opts.HTTP2PriorKnowledge
+	h2opts.DisableHealthPing = opts.DisableHTTP2HealthPing
+	h2opts.ControlWriteTimeout = opts.HTTP2ControlWriteTimeout
+	h2opts.ConnTimeout = opts.ConnTimeout
+	h2opts.ConnectIP = opts.ConnectIP
+	h2opts.CustomCACerts = opts.CustomCACerts
 	h2opts.SNI = opts.SNI
 	h2opts.DisableSNI = opts.DisableSNI
 
@@ -350,6 +445,7 @@ func (s *Sender) convertToHTTP2Options(opts Options) *http2.Options {
 	// Pass per-request read timeout (v2.2.0+) so the HTTP/2 request goroutine can
 	// bound how long it waits for response frames.
 	h2opts.ReadTimeout = opts.ReadTimeout
+	h2opts.WriteTimeout = opts.WriteTimeout
 
 	// Pass protocol fallback setting (DEF-16, v2.1.4+)
 	h2opts.EnableProtocolFallback = opts.EnableProtocolFallback
@@ -357,14 +453,53 @@ func (s *Sender) convertToHTTP2Options(opts Options) *http2.Options {
 	return h2opts
 }
 
-// convertHTTP2Response converts HTTP/2 response to common Response format
-func (s *Sender) convertHTTP2Response(resp *http2.Response) *Response {
-	// Create buffer for raw response
-	rawBuf := buffer.New(10 * 1024 * 1024) // 10MB default
+// On a spill failure the final received frame can still be represented in Raw.
+type http2BodyStore struct {
+	*buffer.Buffer
+	tail        []byte
+	omitRaw     bool
+	writer      io.Writer
+	writerBytes int64
+}
 
-	// Format response as HTTP/1.1-style text
-	rawText := s.http2Client.FormatResponse(resp)
-	rawBuf.Write(rawText)
+func (s *http2BodyStore) Write(data []byte) (int, error) {
+	n, err := s.Buffer.Write(data)
+	if err != nil && !s.omitRaw {
+		s.tail = append(s.tail, data[n:]...)
+	}
+	if err == nil && n == len(data) && s.writer != nil {
+		n, err = s.writer.Write(data)
+		if n >= 0 && n <= len(data) {
+			s.writerBytes += int64(n)
+		}
+	}
+	return n, err
+}
+
+// A failed body open still allows the formatter to emit headers. Returning
+// the failure at the body boundary also prevents emission of final trailers.
+type unavailableBody struct{ cause error }
+
+func (b unavailableBody) Read([]byte) (int, error) { return 0, b.cause }
+
+// convertHTTP2Response converts HTTP/2 response to common Response format
+func (s *Sender) convertHTTP2Response(resp *http2.Response, store *http2BodyStore, rawBuf *buffer.Buffer) (*Response, error) {
+	body := store.Buffer
+	var storeErr error
+	if !store.omitRaw {
+		reader, openErr := body.Reader()
+		if openErr != nil {
+			storeErr = s.http2Client.WriteResponseFrom(rawBuf, resp, unavailableBody{openErr})
+			if !stderrors.Is(storeErr, openErr) {
+				storeErr = stderrors.Join(openErr, storeErr)
+			}
+		} else {
+			storeErr = stderrors.Join(s.http2Client.WriteResponseFrom(rawBuf, resp, io.MultiReader(reader, bytes.NewReader(store.tail))), reader.Close())
+		}
+		if storeErr != nil {
+			storeErr = stderrors.Join(ErrIncomplete, storeErr)
+		}
+	}
 
 	// Convert headers to HTTP/1.1 format
 	headers := make(map[string][]string)
@@ -373,11 +508,14 @@ func (s *Sender) convertHTTP2Response(resp *http2.Response) *Response {
 	}
 
 	// Calculate body and raw sizes
-	bodyBytes := int64(len(resp.Body))
-	rawBytes := int64(len(rawText))
+	bodyBytes := body.Size()
+	rawBytes := rawBuf.Size()
 
 	// Generate status line
-	statusLine := fmt.Sprintf("HTTP/2 %d %s", resp.Status, resp.StatusText)
+	var statusLine string
+	if resp.Status != 0 {
+		statusLine = fmt.Sprintf("HTTP/2 %d %s", resp.Status, resp.StatusText)
+	}
 
 	// Use metrics from HTTP/2 response if available, otherwise create minimal metrics
 	var timingMetrics timing.Metrics
@@ -394,15 +532,23 @@ func (s *Sender) convertHTTP2Response(resp *http2.Response) *Response {
 		metricsPtr = &timingMetrics
 	}
 
-	return &Response{
-		StatusCode:  resp.Status,
-		StatusLine:  statusLine,
-		Headers:     headers,
-		Body:        buffer.NewWithData(resp.Body),
-		Raw:         rawBuf,
-		HTTPVersion: resp.HTTPVersion,
-		BodyBytes:   bodyBytes,
-		RawBytes:    rawBytes,
+	var interim []InformationalResponse
+	for _, v := range resp.Informational {
+		interim = append(interim, InformationalResponse{StatusCode: v.Status, StatusLine: fmt.Sprintf("HTTP/2 %d", v.Status), Headers: v.Headers})
+	}
+	return &Response{Informational: interim,
+		Method:          resp.Method,
+		StatusCode:      resp.Status,
+		Trailers:        resp.Trailers,
+		StatusLine:      statusLine,
+		Headers:         headers,
+		Body:            body,
+		Incomplete:      storeErr != nil,
+		Raw:             rawBuf,
+		HTTPVersion:     resp.HTTPVersion,
+		BodyBytes:       bodyBytes,
+		BodyWriterBytes: store.writerBytes,
+		RawBytes:        rawBytes,
 
 		// Timing metrics (use from HTTP/2 response)
 		Timings: timingMetrics,
@@ -415,13 +561,19 @@ func (s *Sender) convertHTTP2Response(resp *http2.Response) *Response {
 		TLSVersion:         resp.TLSVersion,
 		TLSCipherSuite:     resp.TLSCipherSuite,
 		TLSServerName:      resp.TLSServerName,
+		TLSALPN:            resp.NegotiatedProtocol,
+		TLSChainVerified:   resp.TLSChainVerified,
+		TLSResumed:         resp.TLSResumed,
+		LocalAddr:          resp.LocalAddr,
+		RemoteAddr:         resp.RemoteAddr,
+		ConnectionID:       resp.ConnectionID,
 		ConnectionReused:   resp.ConnectionReused,
 
 		// Proxy metadata
 		ProxyUsed: resp.ProxyUsed,
 		ProxyType: resp.ProxyType,
 		ProxyAddr: resp.ProxyAddr,
-	}
+	}, storeErr
 }
 
 // NewBuffer creates a new buffer with the specified memory limit.
@@ -453,4 +605,67 @@ func DefaultOptions(scheme, host string, port int) Options {
 		ConnTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second,
 	}
+}
+
+var ErrIncomplete = client.ErrIncomplete
+
+// ErrResponseBodyLimit indicates a stored response exceeded MaxResponseBodyBytes.
+var ErrResponseBodyLimit = client.ErrResponseBodyLimit
+
+// ErrResponseContentLength identifies invalid or mismatched response Content-Length.
+var ErrResponseContentLength = client.ErrResponseContentLength
+
+// ErrStreamBodyLimit indicates a live response exceeded StreamMaxResponseBodyBytes.
+var ErrStreamBodyLimit = client.ErrStreamBodyLimit
+
+// HTTP2NegotiationError records the ALPN selection when a connection cannot use h2.
+type HTTP2NegotiationError = errors.HTTP2NegotiationError
+
+// ErrHTTP2NotNegotiated identifies a successful TLS handshake without h2 ALPN.
+var ErrHTTP2NotNegotiated = errors.ErrHTTP2NotNegotiated
+
+func (s *Sender) Close() error {
+	s.closeOnce.Do(func() {
+		s.shutdown()
+		s.closeErr = stderrors.Join(s.client.Close(), s.http2Client.Close())
+	})
+	return s.closeErr
+}
+
+// DoRaw sends one HTTP/1 request and returns the unparsed response stream.
+// Close the reader to release its dedicated connection.
+func (s *Sender) DoRaw(ctx context.Context, request []byte, opts Options) (io.ReadCloser, error) {
+	if s.lifetime.Err() != nil {
+		return nil, net.ErrClosed
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(s.lifetime, func() { cancel(net.ErrClosed) })
+	body, err := s.client.DoRaw(ctx, request, opts)
+	stop()
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	return &ownedStream{body, func() { cancel(nil) }}, nil
+}
+
+type ownedStream struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (s *ownedStream) Close() error { err := s.ReadCloser.Close(); s.cancel(); return err }
+
+type PipelineConfig = client.PipelineConfig
+type PipelineResult = client.PipelineResult
+type PipelineClient = client.PipelineClient
+type InformationalResponse = client.InformationalResponse
+
+var ErrOutcomeUnknown = client.ErrOutcomeUnknown
+
+// ErrResponseQueueLimit identifies a bounded HTTP/2 response queue failure.
+var ErrResponseQueueLimit = http2.ErrResponseQueueLimit
+
+func NewPipelineClient(opts Options, config PipelineConfig) (*PipelineClient, error) {
+	return client.NewPipelineClient(opts, config)
 }

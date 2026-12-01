@@ -5,22 +5,55 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
 
+	rawerrors "github.com/WhileEndless/go-rawhttp/pkg/errors"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // FrameHandler handles raw HTTP/2 frame operations
 type FrameHandler struct {
 	framer    *http2.Framer
+	input     *frameInput
 	converter *Converter
+}
+
+// frameInput copies control payloads while the framer parses and validates them.
+type frameInput struct {
+	reader  io.Reader
+	capture *bytes.Buffer
+}
+
+func (in *frameInput) Read(p []byte) (int, error) {
+	n, err := in.reader.Read(p)
+	if in.capture != nil {
+		in.capture.Write(p[:n])
+	}
+	return n, err
 }
 
 // NewFrameHandler creates a new frame handler
 func NewFrameHandler(rw io.ReadWriter) *FrameHandler {
-	return &FrameHandler{
-		framer:    http2.NewFramer(rw, rw),
-		converter: NewConverter(),
-	}
+	converter := NewConverter()
+	input := &frameInput{reader: rw}
+	framer := http2.NewFramer(rw, input)
+	framer.ReadMetaHeaders = converter.decoder
+	return &FrameHandler{framer: framer, input: input, converter: converter}
+}
+
+// SetMaxReadFrameSize limits the payload size of each inbound frame, including
+// CONTINUATION frames. Configure it between reads to match the receive budget.
+// Zero accepts only empty frames. The default is the 24-bit protocol maximum.
+func (h *FrameHandler) SetMaxReadFrameSize(size uint32) {
+	h.framer.SetMaxReadFrameSize(size)
+}
+
+// SetMaxHeaderListSize limits decoded field sizes across one HEADERS block
+// and its CONTINUATION frames. Zero restores the framer default (16 MiB).
+// Configure it between reads.
+func (h *FrameHandler) SetMaxHeaderListSize(size uint32) {
+	h.framer.MaxHeaderListSize = size
 }
 
 // SendFrame sends a single frame
@@ -47,105 +80,142 @@ func (h *FrameHandler) SendFrames(frames []Frame) error {
 
 // ReadFrame reads a single frame
 func (h *FrameHandler) ReadFrame() (Frame, error) {
-	rawFrame, err := h.framer.ReadFrame()
+	header, err := h.framer.ReadFrameHeader()
 	if err != nil {
 		return nil, err
 	}
-
-	switch f := rawFrame.(type) {
-	case *http2.HeadersFrame:
-		return h.convertHeadersFrame(f)
-	case *http2.DataFrame:
-		return h.convertDataFrame(f)
-	default:
-		// Return as generic frame for other types
-		return &GenericFrame{
-			frameType: f.Header().Type,
-			streamId:  f.Header().StreamID,
-			flags:     f.Header().Flags,
-			payload:   nil, // Could extract if needed
-		}, nil
+	// HEADERS may also consume CONTINUATION frames during HPACK decoding.
+	// Both HEADERS and DATA already have dedicated owned representations.
+	if header.Type == http2.FrameHeaders || header.Type == http2.FrameData {
+		frame, err := h.framer.ReadFrameForHeader(header)
+		if err != nil {
+			return nil, err
+		}
+		if f, ok := frame.(*http2.MetaHeadersFrame); ok {
+			return h.convertHeadersFrame(f)
+		}
+		return h.convertDataFrame(frame.(*http2.DataFrame))
 	}
+	var payload bytes.Buffer
+	h.input.capture = &payload
+	_, err = h.framer.ReadFrameForHeader(header)
+	h.input.capture = nil
+	if err != nil {
+		return nil, err
+	}
+	return &GenericFrame{
+		frameType: header.Type, streamId: header.StreamID,
+		flags: header.Flags, payload: payload.Bytes(),
+	}, nil
 }
 
 // sendHeadersFrame sends a HEADERS frame
 func (h *FrameHandler) sendHeadersFrame(frame *HeadersFrame) error {
-	// Encode headers using HPACK
-	encodedHeaders, err := h.converter.EncodeHeaders(frame.Headers)
-	if err != nil {
+	return writeHeaderBlock(h.framer, h.converter.encoder, &h.converter.encBuf, frame, 16384)
+}
+
+func writeHeaderBlock(framer *http2.Framer, encoder *hpack.Encoder, buf *bytes.Buffer, frame *HeadersFrame, maxSize int) error {
+	buf.Reset()
+	if err := encodeHeaderFields(encoder, frame.Fields, frame.Headers); err != nil {
 		return fmt.Errorf("failed to encode headers: %w", err)
 	}
-
-	// Calculate frame size
-	frameSize := len(encodedHeaders)
+	firstSize := maxSize
 	if frame.Priority != nil {
-		frameSize += 5 // Priority fields
+		firstSize -= 5
 	}
 	if frame.PadLength > 0 {
-		frameSize += int(frame.PadLength) + 1
+		firstSize -= 1 + int(frame.PadLength)
 	}
-
-	// Write frame using raw frame method
-	if err := h.framer.WriteRawFrame(http2.FrameHeaders, frame.Flags(), frame.StreamId, encodedHeaders); err != nil {
-		return fmt.Errorf("failed to write headers frame: %w", err)
+	block := buf.Bytes()
+	n := min(firstSize, len(block))
+	err := framer.WriteHeaders(http2.HeadersFrameParam{
+		StreamID: frame.StreamId, EndStream: frame.EndStream,
+		BlockFragment: block[:n], EndHeaders: frame.EndHeaders && n == len(block),
+		Priority: convertPriority(frame.Priority), PadLength: frame.PadLength,
+	})
+	for block = block[n:]; err == nil && len(block) > 0; block = block[n:] {
+		n = min(maxSize, len(block))
+		err = framer.WriteContinuation(frame.StreamId, frame.EndHeaders && n == len(block), block[:n])
 	}
-
-	return nil
+	return err
 }
 
 // sendDataFrame sends a DATA frame
 func (h *FrameHandler) sendDataFrame(frame *DataFrame) error {
-	// Calculate frame size
-	frameSize := len(frame.Data)
-	if frame.PadLength > 0 {
-		frameSize += int(frame.PadLength) + 1
-	}
-
-	// Write frame
-	if err := h.framer.WriteData(frame.StreamId, frame.EndStream, frame.Data); err != nil {
+	if err := frame.writeTo(h.framer); err != nil {
 		return fmt.Errorf("failed to write data frame: %w", err)
 	}
-
 	return nil
 }
 
+func (f *DataFrame) writeTo(framer *http2.Framer) error {
+	var padding []byte
+	if f.Padded || f.PadLength > 0 {
+		padding = make([]byte, f.PadLength)
+	}
+	return framer.WriteDataPadded(f.StreamId, f.EndStream, f.Data, padding)
+}
+
+// dataPadding reads the framing overhead after the framer has validated it.
+func dataPadding(f *http2.DataFrame) (bool, uint8) {
+	if !f.Flags.Has(http2.FlagDataPadded) {
+		return false, 0
+	}
+	return true, uint8(int(f.Length) - len(f.Data()) - 1)
+}
+
 // convertHeadersFrame converts http2.HeadersFrame to our HeadersFrame
-func (h *FrameHandler) convertHeadersFrame(f *http2.HeadersFrame) (*HeadersFrame, error) {
-	// Decode headers
-	headers, err := h.converter.DecodeHeaders(f.HeaderBlockFragment())
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode headers: %w", err)
+func (h *FrameHandler) convertHeadersFrame(f *http2.MetaHeadersFrame) (Frame, error) {
+	if f.Truncated {
+		return nil, headerListLimitError(f.StreamID)
 	}
-
-	frame := &HeadersFrame{
+	return &HeadersFrame{
 		StreamId:   f.StreamID,
-		Headers:    headers,
+		Fields:     slices.Clone(f.Fields),
+		Headers:    headerFieldsToMap(f.Fields),
 		EndStream:  f.StreamEnded(),
-		EndHeaders: f.HeadersEnded(),
-	}
+		EndHeaders: true,
+		Priority:   receivedHeaderPriority(f),
+	}, nil
+}
 
-	// Extract priority if present
-	if f.HasPriority() {
-		priority := f.Priority
-		frame.Priority = &PriorityParam{
-			StreamDependency: priority.StreamDep,
-			Exclusive:        priority.Exclusive,
-			Weight:           priority.Weight,
-		}
-	}
+func headerListLimitError(id uint32) error {
+	return rawerrors.NewProtocolError("HTTP/2 header list exceeds configured limit",
+		http2.StreamError{StreamID: id, Code: http2.ErrCodeProtocol})
+}
 
-	return frame, nil
+func receivedHeaderPriority(f *http2.MetaHeadersFrame) *PriorityParam {
+	if !f.HasPriority() {
+		return nil
+	}
+	return &PriorityParam{
+		StreamDependency: f.Priority.StreamDep,
+		Exclusive:        f.Priority.Exclusive,
+		Weight:           f.Priority.Weight,
+	}
 }
 
 // convertDataFrame converts http2.DataFrame to our DataFrame
 func (h *FrameHandler) convertDataFrame(f *http2.DataFrame) (*DataFrame, error) {
-	data := f.Data()
+	padded, padLength := dataPadding(f)
+	data := bytes.Clone(f.Data())
 
 	return &DataFrame{
 		StreamId:  f.StreamID,
 		Data:      data,
+		Padded:    padded,
+		PadLength: padLength,
 		EndStream: f.StreamEnded(),
 	}, nil
+}
+
+func receivedResetFrame(id uint32, flags http2.Flags, code http2.ErrCode) *GenericFrame {
+	return &GenericFrame{
+		frameType: http2.FrameRSTStream,
+		streamId:  id,
+		flags:     flags,
+		payload:   binary.BigEndian.AppendUint32(nil, uint32(code)),
+	}
 }
 
 // GenericFrame represents a generic HTTP/2 frame

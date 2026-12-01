@@ -2,40 +2,48 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
+	"os"
 	"time"
 
 	rawhttp "github.com/WhileEndless/go-rawhttp"
 )
 
 func main() {
-	fmt.Println("=== Connection Pooling Test with Proxy ===\n")
+	host := flag.String("host", "", "HTTPS server hostname for the pooling test")
+	flag.Parse()
+	if *host == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
+	fmt.Print("=== Connection Pooling Test with Proxy ===\n\n")
 
 	// Test 1: HTTP/1.1 Connection Reuse with Proxy
 	fmt.Println("Test 1: HTTP/1.1 Connection Pooling with Proxy")
-	testHTTP1PoolingWithProxy()
+	testHTTP1PoolingWithProxy(*host)
 
-	fmt.Println("\n============================================================\n")
+	fmt.Print("\n============================================================\n\n")
 
 	// Test 2: HTTP/2 Connection Reuse with Proxy
 	fmt.Println("Test 2: HTTP/2 Connection Pooling with Proxy")
-	testHTTP2PoolingWithProxy()
+	testHTTP2PoolingWithProxy(*host)
 
-	fmt.Println("\n============================================================\n")
+	fmt.Print("\n============================================================\n\n")
 
 	// Test 3: Different Proxies Should Use Different Connections
 	fmt.Println("Test 3: Different Proxies Should NOT Share Connections")
-	testDifferentProxiesNoSharing()
+	testDifferentProxiesNoSharing(*host)
 }
 
-func testHTTP1PoolingWithProxy() {
+func testHTTP1PoolingWithProxy(host string) {
 	// IMPORTANT: Create NEW sender for this test to have fresh connection pool
 	// In real usage, same sender instance would be reused across requests
 	sender := rawhttp.NewSender()
 	ctx := context.Background()
 
 	opts := rawhttp.Options{
-		Host:            "cyberwise.com",
+		Host:            host,
 		Port:            443,
 		Scheme:          "https",
 		Protocol:        "http/1.1",
@@ -49,7 +57,7 @@ func testHTTP1PoolingWithProxy() {
 	}
 
 	// Build raw HTTP request
-	rawReq := []byte("GET / HTTP/1.1\r\nHost: cyberwise.com\r\nConnection: keep-alive\r\n\r\n")
+	rawReq := []byte("GET / HTTP/1.1\r\nHost: " + host + "\r\nConnection: keep-alive\r\n\r\n")
 
 	// Make first request
 	resp1, err := sender.Do(ctx, rawReq, opts)
@@ -99,14 +107,14 @@ func testHTTP1PoolingWithProxy() {
 	}
 }
 
-func testHTTP2PoolingWithProxy() {
+func testHTTP2PoolingWithProxy(host string) {
 	sender := rawhttp.NewSender()
 	ctx := context.Background()
 
 	fmt.Println("[DEBUG] HTTP/2 Test Starting...")
 
 	opts := rawhttp.Options{
-		Host:            "cyberwise.com",
+		Host:            host,
 		Port:            443,
 		Scheme:          "https",
 		Protocol:        "http/2",
@@ -120,7 +128,7 @@ func testHTTP2PoolingWithProxy() {
 	}
 
 	// Build raw HTTP request (HTTP/2 will convert this)
-	rawReq := []byte("GET / HTTP/2\r\nHost: cyberwise.com\r\n\r\n")
+	rawReq := []byte("GET / HTTP/2\r\nHost: " + host + "\r\n\r\n")
 
 	// Make first HTTP/2 request
 	resp1, err := sender.Do(ctx, rawReq, opts)
@@ -168,14 +176,14 @@ func testHTTP2PoolingWithProxy() {
 	}
 }
 
-func testDifferentProxiesNoSharing() {
+func testDifferentProxiesNoSharing(host string) {
 	sender1 := rawhttp.NewSender()
 	sender2 := rawhttp.NewSender()
 	ctx := context.Background()
 
 	// Options with proxy
 	opts1 := rawhttp.Options{
-		Host:            "cyberwise.com",
+		Host:            host,
 		Port:            443,
 		Scheme:          "https",
 		Protocol:        "http/1.1",
@@ -190,7 +198,7 @@ func testDifferentProxiesNoSharing() {
 
 	// Options without proxy
 	opts2 := rawhttp.Options{
-		Host:            "cyberwise.com",
+		Host:            host,
 		Port:            443,
 		Scheme:          "https",
 		Protocol:        "http/1.1",
@@ -199,7 +207,7 @@ func testDifferentProxiesNoSharing() {
 		// No proxy
 	}
 
-	rawReq := []byte("GET / HTTP/1.1\r\nHost: cyberwise.com\r\n\r\n")
+	rawReq := []byte("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n")
 
 	// Request with proxy
 	resp1, err := sender1.Do(ctx, rawReq, opts1)

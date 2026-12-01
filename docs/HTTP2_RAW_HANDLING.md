@@ -148,14 +148,12 @@ type Options struct {
     
     // HTTP/2 specific options
     Protocol           string  // "http/1.1" or "http/2"
-    HTTP2Settings      *HTTP2Settings
-    EnableServerPush   bool
-    MaxConcurrentStreams int
+    HTTP2Settings      *HTTP2TransportSettings
 }
 
-type HTTP2Settings struct {
+type HTTP2TransportSettings struct {
     HeaderTableSize      uint32
-    EnablePush           bool
+    EnableServerPush     bool
     MaxConcurrentStreams uint32
     InitialWindowSize    uint32
     MaxFrameSize         uint32
@@ -224,11 +222,9 @@ opts := rawhttp.Options{
     Scheme:   "https",
     Host:     "api.example.com",
     Port:     443,
-    HTTP2Settings: &rawhttp.HTTP2Settings{
-        MaxConcurrentStreams: 100,
-        InitialWindowSize:    65535,
-    },
+    HTTP2Settings: rawhttp.DefaultHTTP2TransportSettings(),
 }
+opts.HTTP2Settings.InitialWindowSize = 65535
 
 // Send request (automatic conversion to HTTP/2)
 resp, err := sender.Do(ctx, rawRequest, opts)

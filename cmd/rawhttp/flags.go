@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"time"
 
 	flag "github.com/spf13/pflag"
 )
@@ -11,24 +12,26 @@ import (
 // version so `--version` and the default User-Agent always reflect the release.
 func appVersion() string { return libVersion() }
 
+type dataArgument struct {
+	flag, value string
+}
+
 // Config holds every parsed command-line option. It is the single source of
 // truth that request.go / options.go / output.go consume.
 type Config struct {
+	HTTP1MaxResponseHeaderBytes int
+	MaxInformationalResponses   uint32
 	// Request shaping
-	Method     string
-	Headers    []string
-	Data       []string
-	DataBinary []string
-	DataRaw    []string
-	DataHex    []string
-	DataBase64 []string
-	Forms      []string
-	UserAgent  string
-	Referer    string
-	Cookie     string
-	User       string
-	Get        bool
-	Head       bool
+	Method    string
+	Headers   []string
+	Data      []dataArgument
+	Forms     []string
+	UserAgent string
+	Referer   string
+	Cookie    string
+	User      string
+	Get       bool
+	Head      bool
 
 	// Redirects (the library does not auto-follow; redirect.go implements -L)
 	FollowRedirects bool
@@ -44,28 +47,34 @@ type Config struct {
 	ShowTiming bool
 
 	// Output rendering (beautify + syntax-highlight + color layer)
-	Color         bool
-	NoColor       bool
-	Beautify      bool
-	NoBeautify    bool
-	Theme         string
-	Style         string
-	PrintBinary   bool
-	MaxRenderSize int64
+	Color                 bool
+	NoColor               bool
+	Beautify              bool
+	NoBeautify            bool
+	Theme                 string
+	Style                 string
+	PrintBinary           bool
+	MaxRenderSize         int64
+	BodyMemLimit          string
+	MaxResponseBodyBytes  string
+	CaptureMismatchedBody bool
 
 	// Connection / TLS
-	Insecure       bool
-	ConnectTimeout float64
-	MaxTime        float64
-	Proxy          string
-	ProxyUser      string
-	HTTP11         bool
-	HTTP2          bool
-	HTTP2Prior     bool
-	Resolve        []string
-	CertFile       string
-	KeyFile        string
-	CACert         string
+	Insecure                 bool
+	ConnectTimeout           float64
+	MaxTime                  float64
+	Proxy                    string
+	ProxyUser                string
+	ProxyResolveDNS          bool
+	HTTP11                   bool
+	HTTP2                    bool
+	HTTP2Prior               bool
+	RetryH2CUpgrade          bool
+	HTTP2ControlWriteTimeout time.Duration
+	Resolve                  []string
+	CertFile                 string
+	KeyFile                  string
+	CACert                   string
 
 	// Download manager (IDM-style segmented, multi-connection downloads)
 	Download   bool
@@ -74,20 +83,28 @@ type Config struct {
 	NoProgress bool
 
 	// Library superpowers
-	SNI        string
-	DisableSNI bool
-	ConnectTo  []string
-	ConnectIP  string
-	RawRequest string
-	Reuse      bool
-	TLSMin     string
-	TLSMax     string
+	SNI                    string
+	DisableSNI             bool
+	ConnectTo              []string
+	ConnectIP              string
+	RawRequest             string
+	RawRequests            []string
+	RejectRawNormalization bool
+	MaxRawRequestBytes     int64
+	MaxPipelineBytes       int64
+	Pipeline               bool
+	RawResponse            bool
+	OutputDir              string
+	Reuse                  bool
+	DisableStaleRetry      bool
+	TLS12Ciphers           []string
+	TLSMin                 string
+	TLSMax                 string
 
 	// Additional curl-compatible flags (so pasted curl commands don't break)
 	PathAsIs        bool
 	Compressed      bool
 	NoCompressed    bool
-	DataURLEnc      []string
 	Fail            bool
 	Range           string
 	GlobOff         bool
@@ -116,12 +133,18 @@ func parseFlags(args []string) (*Config, error) {
 	// --- Request shaping ---------------------------------------------------
 	fs.StringVarP(&cfg.Method, "request", "X", "", "Specify request method to use")
 	fs.StringArrayVarP(&cfg.Headers, "header", "H", nil, "Pass custom header(s) to server (repeatable)")
-	fs.StringArrayVarP(&cfg.Data, "data", "d", nil, "HTTP POST data (urlencoded; @file to read a file)")
-	fs.StringArrayVar(&cfg.DataBinary, "data-binary", nil, "HTTP POST data exactly as specified")
-	fs.StringArrayVar(&cfg.DataRaw, "data-raw", nil, "HTTP POST data, '@' allowed literally")
-	fs.StringArrayVar(&cfg.DataHex, "data-hex", nil, "HTTP POST data given as hex; decoded to raw bytes (@file to read a file). Safe for NUL/binary bodies")
-	fs.StringArrayVar(&cfg.DataBase64, "data-base64", nil, "HTTP POST data given as base64; decoded to raw bytes (@file to read a file). Safe for NUL/binary bodies")
-	fs.StringArrayVar(&cfg.DataURLEnc, "data-urlencode", nil, "HTTP POST data, URL-encoded")
+	registerData := func(name, short, usage string) {
+		fs.FuncP(name, short, usage, func(value string) error {
+			cfg.Data = append(cfg.Data, dataArgument{name, value})
+			return nil
+		})
+	}
+	registerData("data", "d", "Append `value` to POST data (@file reads a file and strips newlines)")
+	registerData("data-binary", "", "Append `value` to POST data (@file preserves file bytes)")
+	registerData("data-raw", "", "Append literal `value` to POST data, including a leading '@'")
+	registerData("data-hex", "", "Decode hexadecimal `value` and append its bytes to POST data (@file supported)")
+	registerData("data-base64", "", "Decode base64 `value` and append its bytes to POST data (@file supported)")
+	registerData("data-urlencode", "", "URL-encode `value` and append it to POST data")
 	fs.StringArrayVarP(&cfg.Forms, "form", "F", nil, "Specify multipart MIME data (repeatable)")
 	fs.StringVarP(&cfg.UserAgent, "user-agent", "A", "", "Send User-Agent <name> to server")
 	fs.StringVarP(&cfg.Referer, "referer", "e", "", "Referrer URL")
@@ -151,6 +174,11 @@ func parseFlags(args []string) (*Config, error) {
 	fs.StringVar(&cfg.Theme, "theme", "dark", "UI theme for highlighting: dark or light (affects CLI and --html)")
 	fs.StringVar(&cfg.Style, "style", "", "Explicit chroma style name (overrides --theme)")
 	fs.BoolVar(&cfg.PrintBinary, "print-binary", false, "Print binary/image bodies raw instead of summarizing them")
+	fs.IntVar(&cfg.HTTP1MaxResponseHeaderBytes, "http1-max-response-header-bytes", 0, "Byte limit per parsed HTTP/1 response status line and header or trailer block (0 uses 65536)")
+	fs.Uint32Var(&cfg.MaxInformationalResponses, "max-informational-responses", 0, "Maximum interim responses per stored response (0 uses 32)")
+	fs.StringVar(&cfg.BodyMemLimit, "body-mem-limit", "", "Spill each response body to disk above this size (bytes or K/M/G, default 4M)")
+	fs.StringVar(&cfg.MaxResponseBodyBytes, "max-response-body-bytes", "", "Stop a stored response after this many payload bytes (bytes or K/M/G)")
+	fs.BoolVar(&cfg.CaptureMismatchedBody, "capture-mismatched-body", false, "Keep response bytes despite a Content-Length error on a stored exchange")
 	fs.Int64Var(&cfg.MaxRenderSize, "max-render-size", defaultMaxRenderSize, "Maximum body size (bytes) to beautify/highlight")
 
 	// --- Connection / TLS --------------------------------------------------
@@ -159,9 +187,12 @@ func parseFlags(args []string) (*Config, error) {
 	fs.Float64VarP(&cfg.MaxTime, "max-time", "m", 0, "Maximum time for the whole transfer in seconds (default: no limit, like curl)")
 	fs.StringVarP(&cfg.Proxy, "proxy", "x", "", "Use this proxy ([scheme://]host[:port])")
 	fs.StringVar(&cfg.ProxyUser, "proxy-user", "", "Proxy user and password (user:password)")
+	fs.BoolVar(&cfg.ProxyResolveDNS, "proxy-resolve-dns", false, "Send the origin hostname to an HTTP, HTTPS, or SOCKS5 proxy")
 	fs.BoolVar(&cfg.HTTP11, "http1.1", false, "Use HTTP 1.1")
 	fs.BoolVar(&cfg.HTTP2, "http2", false, "Try HTTP/2, fall back to HTTP/1.1 if unsupported (like curl --http2)")
 	fs.BoolVar(&cfg.HTTP2Prior, "http2-prior-knowledge", false, "Force HTTP/2 with no fallback (error if the server doesn't support it)")
+	fs.BoolVar(&cfg.RetryH2CUpgrade, "retry-h2c-upgrade", false, "With --http2, allow one direct HTTP/2 retry when a cleartext Upgrade peer sends GOAWAY before processing a safe request")
+	fs.DurationVar(&cfg.HTTP2ControlWriteTimeout, "http2-control-write-timeout", 0, "Maximum wait for HTTP/2 control processing (default: 1s)")
 	fs.StringArrayVar(&cfg.Resolve, "resolve", nil, "Resolve the host+port to this address (host:port:addr)")
 	fs.StringVar(&cfg.CertFile, "cert", "", "Client certificate file (mTLS)")
 	fs.StringVar(&cfg.KeyFile, "key", "", "Private key file (mTLS)")
@@ -178,8 +209,16 @@ func parseFlags(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.DisableSNI, "disable-sni", false, "Disable the TLS SNI extension entirely")
 	fs.StringArrayVar(&cfg.ConnectTo, "connect-to", nil, "Connect to host (HOST1:PORT1:HOST2:PORT2)")
 	fs.StringVar(&cfg.ConnectIP, "connect-ip", "", "Connect to this IP directly, bypassing DNS")
-	fs.StringVar(&cfg.RawRequest, "raw-request", "", "Send a raw HTTP request read from file ('-' = stdin)")
+	fs.Int64Var(&cfg.MaxPipelineBytes, "max-pipeline-bytes", 0, "Maximum total pipeline request bytes, counting the larger of input and prepared size per request (0 = unlimited)")
+	fs.BoolVar(&cfg.Pipeline, "pipeline", false, "Send ordered HTTP/1.1 requests to one origin")
+	fs.BoolVar(&cfg.RawResponse, "raw-response", false, "Stream HTTP/1 response bytes until EOF")
+	fs.StringVar(&cfg.OutputDir, "output-dir", "", "Save each pipeline response to a separate file")
+	fs.BoolVar(&cfg.RejectRawNormalization, "reject-raw-normalization", false, "Reject raw files requiring header normalization and pipeline entries requiring reserialization")
+	fs.Int64Var(&cfg.MaxRawRequestBytes, "max-raw-request-bytes", 0, "Maximum input bytes per --raw-request file or stdin (0 = unlimited)")
+	fs.StringArrayVar(&cfg.RawRequests, "raw-request", nil, "Send a raw HTTP request read from file ('-' = stdin)")
+	fs.BoolVar(&cfg.DisableStaleRetry, "no-stale-retry", false, "Return a stale connection error on the first attempt")
 	fs.BoolVar(&cfg.Reuse, "reuse", false, "Enable keep-alive connection reuse / pooling")
+	fs.StringSliceVar(&cfg.TLS12Ciphers, "tls12-ciphers", nil, "Allowed TLS 1.0–1.2 cipher suites (comma-separated IANA names)")
 	fs.StringVar(&cfg.TLSMin, "tls-min", "", "Minimum TLS version (1.0, 1.1, 1.2, 1.3)")
 	fs.StringVar(&cfg.TLSMax, "tls-max", "", "Maximum TLS version (1.0, 1.1, 1.2, 1.3)")
 
@@ -216,6 +255,45 @@ func parseFlags(args []string) (*Config, error) {
 		os.Exit(0)
 	}
 
+	if cfg.ProxyResolveDNS && cfg.Proxy == "" {
+		return nil, fmt.Errorf("--proxy-resolve-dns requires --proxy")
+	}
+	if cfg.RetryH2CUpgrade && (!cfg.HTTP2 || cfg.HTTP2Prior || cfg.HTTP11) {
+		return nil, fmt.Errorf("--retry-h2c-upgrade requires --http2 alone as the HTTP version option")
+	}
+	if cfg.MaxResponseBodyBytes != "" && (cfg.RawResponse || cfg.Download || cfg.Parallel > 1) {
+		return nil, fmt.Errorf("--max-response-body-bytes requires a stored response and cannot be used with --raw-response or segmented downloads")
+	}
+	if cfg.CaptureMismatchedBody && (cfg.RawResponse || cfg.Pipeline || cfg.Download || cfg.Parallel > 1) {
+		return nil, fmt.Errorf("--capture-mismatched-body requires a single stored response")
+	}
+	if cfg.HTTP1MaxResponseHeaderBytes < 0 {
+		return nil, fmt.Errorf("--http1-max-response-header-bytes must be nonnegative")
+	}
+	if cfg.MaxPipelineBytes < 0 || (cfg.MaxPipelineBytes > 0 && !cfg.Pipeline) {
+		return nil, fmt.Errorf("--max-pipeline-bytes requires --pipeline and a nonnegative value")
+	}
+	if cfg.RejectRawNormalization && len(cfg.RawRequests) == 0 {
+		return nil, fmt.Errorf("--reject-raw-normalization requires --raw-request")
+	}
+	if cfg.MaxRawRequestBytes < 0 {
+		return nil, fmt.Errorf("--max-raw-request-bytes must be nonnegative")
+	}
+	if len(cfg.RawRequests) > 0 {
+		cfg.RawRequest = cfg.RawRequests[0]
+	}
+	if !cfg.Pipeline && len(cfg.RawRequests) > 1 {
+		return nil, fmt.Errorf("multiple requests require --pipeline")
+	}
+	if cfg.Pipeline && (len(cfg.RawRequests) == 0 || cfg.RawResponse || cfg.OutputFile != "" || cfg.FollowRedirects) {
+		return nil, fmt.Errorf("--pipeline requires request files and a single origin; use --output-dir for files")
+	}
+	if !cfg.Pipeline && cfg.OutputDir != "" {
+		return nil, fmt.Errorf("--output-dir requires --pipeline")
+	}
+	if (cfg.Pipeline || cfg.RawResponse) && (cfg.HTTP2 || cfg.HTTP2Prior || cfg.Download || cfg.Parallel > 1 || cfg.JSONOut || cfg.XMLOut || cfg.HTMLOut != "") {
+		return nil, fmt.Errorf("incompatible HTTP/1 output or transfer modes")
+	}
 	rest := fs.Args()
 	if len(rest) > 0 {
 		cfg.URL = rest[0]

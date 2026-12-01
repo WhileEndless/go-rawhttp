@@ -33,19 +33,19 @@ func main() {
 
 func demonstrateMultiplexing() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	// Enable connection reuse for multiplexing
 	baseOpts := rawhttp.Options{
-		Scheme:   "https",
-		Host:     "http2.golang.org",
-		Port:     443,
-		Protocol: "http/2",
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			MaxConcurrentStreams: 10,
-			EnableServerPush:     false,
-		},
+		ReuseConnection: true,
+		Scheme:          "https",
+		Host:            "http2.golang.org",
+		Port:            443,
+		Protocol:        "http/2",
+		HTTP2Settings:   rawhttp.DefaultHTTP2TransportSettings(),
 	}
+	baseOpts.HTTP2Settings.MaxConcurrentStreams = 10
 
 	// Prepare multiple requests
 	requests := []struct {
@@ -69,6 +69,9 @@ func demonstrateMultiplexing() {
 			defer wg.Done()
 
 			resp, err := sender.Do(ctx, request, baseOpts)
+			if resp != nil {
+				defer resp.Close()
+			}
 			if err != nil {
 				log.Printf("Request %d (%s) failed: %v", idx, path, err)
 				return
@@ -85,6 +88,7 @@ func demonstrateMultiplexing() {
 
 func demonstrateH2C() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	// H2C request (HTTP/2 over cleartext)
@@ -95,19 +99,19 @@ Accept: text/html
 `)
 
 	opts := rawhttp.Options{
-		Scheme:   "http", // Note: http, not https
-		Host:     "localhost",
-		Port:     8080,
-		Protocol: "http/2",
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			// H2C specific settings
-			MaxConcurrentStreams: 100,
-			InitialWindowSize:    65535,
-		},
+		Scheme:        "http", // Note: http, not https
+		Host:          "localhost",
+		Port:          8080,
+		Protocol:      "http/2",
+		HTTP2Settings: rawhttp.DefaultHTTP2TransportSettings(),
 	}
+	opts.HTTP2Settings.InitialWindowSize = 65535
 
 	// Note: This will only work if you have an H2C-enabled server running
 	resp, err := sender.Do(ctx, request, opts)
+	if resp != nil {
+		defer resp.Close()
+	}
 	if err != nil {
 		fmt.Printf("H2C request failed (expected if no H2C server): %v\n", err)
 		return
@@ -119,6 +123,7 @@ Accept: text/html
 
 func demonstrateCustomHeaders() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	// Request with custom headers and values
@@ -143,6 +148,9 @@ User-Agent: go-rawhttp/2.0 (custom-client)
 	}
 
 	resp, err := sender.Do(ctx, request, opts)
+	if resp != nil {
+		defer resp.Close()
+	}
 	if err != nil {
 		log.Printf("Custom headers request failed: %v", err)
 		return
@@ -162,6 +170,7 @@ User-Agent: go-rawhttp/2.0 (custom-client)
 
 func demonstrateLargeDownload() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	// Request for large resource
@@ -172,20 +181,22 @@ Accept: application/octet-stream
 `)
 
 	opts := rawhttp.Options{
-		Scheme:       "https",
-		Host:         "http2.golang.org",
-		Port:         443,
-		Protocol:     "http/2",
-		ReadTimeout:  60 * time.Second,
-		BodyMemLimit: 1024 * 1024, // 1MB before spilling to disk
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			InitialWindowSize: 1024 * 1024 * 10, // 10MB window
-			MaxFrameSize:      1024 * 64,        // 64KB frames
-		},
+		Scheme:        "https",
+		Host:          "http2.golang.org",
+		Port:          443,
+		Protocol:      "http/2",
+		ReadTimeout:   60 * time.Second,
+		BodyMemLimit:  1024 * 1024, // 1MB before spilling to disk
+		HTTP2Settings: rawhttp.DefaultHTTP2TransportSettings(),
 	}
+	opts.HTTP2Settings.InitialWindowSize = 1024 * 1024 * 10
+	opts.HTTP2Settings.MaxFrameSize = 1024 * 64
 
 	start := time.Now()
 	resp, err := sender.Do(ctx, request, opts)
+	if resp != nil {
+		defer resp.Close()
+	}
 	if err != nil {
 		log.Printf("Large download failed: %v", err)
 		return
@@ -204,7 +215,4 @@ Accept: application/octet-stream
 		fmt.Printf("  Throughput: %.2f MB/s\n", throughput)
 	}
 
-	// Clean up
-	resp.Body.Close()
-	resp.Raw.Close()
 }

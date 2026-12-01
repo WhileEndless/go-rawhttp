@@ -167,61 +167,28 @@ defer resp.Body.Close()
 defer resp.Raw.Close()
 ```
 
-## From Previous go-rawhttp Versions
+## From v1.0.0 to v1.1.0
 
-### Version 1.x to 2.x (Current)
+The module path is `github.com/WhileEndless/go-rawhttp`. Update the library
+with `go get github.com/WhileEndless/go-rawhttp@v1.1.0`. The CLI builds from
+the matching source tag using `make build`.
 
-#### Breaking Changes
+- Handle a response and an error together. On interrupted or malformed
+  exchanges, the response can contain useful headers and payload bytes.
+  Close each response you receive and use `errors.Is` or `errors.As`
+  to inspect the cause.
+- Read stored payloads using `resp.Body.Reader()` to support both in-memory
+  and disk-backed responses. Use `Sender.DoStream` when the application
+  needs a live body.
+- Use `HeaderValues` and `TrailerValues` for repeated fields. The
+  `Set-Cookie` values retain their received order.
+- Use the raw HTTP/1 APIs when request bytes must stay exact. The HTTP/2
+  text converter translates the input to HTTP/2 fields and frames.
+- HTTP/2 WebSocket buffered reads return any captured prefix alongside a
+  terminal error. Check the error before consuming the bytes as a complete
+  message.
 
-1. **Package Structure**: Moved from single-file to modular structure
-2. **Error Handling**: Introduced structured errors
-3. **Buffer API**: Enhanced with disk spilling
-
-#### Migration Steps
-
-**Old API (v1.x):**
-```go
-import "github.com/WhileEndless/go-rawhttp"
-
-sender := rawhttp.NewSender()
-resp, err := sender.Do(ctx, request, rawhttp.Options{...})
-if err != nil {
-    // Simple error handling
-    log.Printf("Request failed: %v", err)
-}
-
-// Old buffer access
-data := resp.Body.Bytes()
-```
-
-**New API (v2.x):**
-```go
-import "github.com/WhileEndless/go-rawhttp"
-
-sender := rawhttp.NewSender()
-resp, err := sender.Do(ctx, request, rawhttp.Options{...})
-if err != nil {
-    // Structured error handling
-    if rawErr, ok := err.(*rawhttp.Error); ok {
-        switch rawErr.Type {
-        case rawhttp.ErrorTypeDNS:
-            log.Printf("DNS error: %v", rawErr)
-        case rawhttp.ErrorTypeConnection:
-            log.Printf("Connection error: %v", rawErr)
-        }
-    }
-}
-defer resp.Body.Close()
-defer resp.Raw.Close()
-
-// New buffer access
-reader, err := resp.Body.Reader()
-if err != nil {
-    return err
-}
-defer reader.Close()
-data, err := io.ReadAll(reader)
-```
+See the [API reference](API.md) for request, response, and session ownership.
 
 ## Key Differences and Considerations
 
@@ -229,12 +196,12 @@ data, err := io.ReadAll(reader)
 
 | Feature | net/http | fasthttp | go-rawhttp |
 |---------|----------|----------|------------|
-| Connection Pooling | ✅ | ✅ | N/A |
+| Connection Pooling | ✅ | ✅ | ✅ |
 | Raw Socket Access | ❌ | ❌ | ✅ |
 | Memory Efficiency | Medium | High | High |
 | Timing Metrics | Basic | Basic | Detailed |
 | Error Details | Basic | Basic | Structured |
-| Protocol Support | HTTP/1.1, HTTP/2 | HTTP/1.1 | HTTP/1.1 |
+| Protocol Support | HTTP/1.1, HTTP/2 | HTTP/1.1 | HTTP/1.1, HTTP/2 |
 
 ### When to Choose go-rawhttp
 
@@ -248,7 +215,6 @@ data, err := io.ReadAll(reader)
 
 **Consider alternatives when:**
 - You need advanced connection management
-- HTTP/2 support is required
 - Simple HTTP requests are sufficient
 - Performance is critical over control
 

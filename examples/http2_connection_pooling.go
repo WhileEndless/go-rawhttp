@@ -35,6 +35,7 @@ func main() {
 
 func demonstrateWithoutPooling() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	opts := rawhttp.Options{
@@ -43,14 +44,9 @@ func demonstrateWithoutPooling() {
 		Port:     443,
 		Protocol: "http/2",
 		// Note: This library creates new connections for each request by default
-		ConnTimeout: 10 * time.Second,
-		ReadTimeout: 30 * time.Second,
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			MaxConcurrentStreams: 100,
-			EnableCompression:    true,
-			InitialWindowSize:    4194304, // 4MB - production optimized
-			MaxFrameSize:         16384,   // 16KB - RFC compliant
-		},
+		ConnTimeout:   10 * time.Second,
+		ReadTimeout:   30 * time.Second,
+		HTTP2Settings: rawhttp.DefaultHTTP2TransportSettings(),
 	}
 
 	request := []byte("GET / HTTP/2\r\nHost: nghttp2.org\r\n\r\n")
@@ -63,16 +59,18 @@ func demonstrateWithoutPooling() {
 
 		resp, err := sender.Do(ctx, request, opts)
 		if err != nil {
+			if resp != nil {
+				resp.Close()
+			}
 			log.Printf("Request %d failed: %v", i+1, err)
 			continue
 		}
 
 		reqTime := time.Since(reqStart)
 		fmt.Printf("  Request %d: Status %d, Time %v, Connection Time: %v\n",
-			i+1, resp.StatusCode, reqTime, resp.Metrics.GetConnectionTime())
+			i+1, resp.StatusCode, reqTime, resp.Timings.GetConnectionTime())
 
-		resp.Body.Close()
-		resp.Raw.Close()
+		resp.Close()
 
 		// Small delay to see the effect
 		time.Sleep(100 * time.Millisecond)
@@ -84,22 +82,18 @@ func demonstrateWithoutPooling() {
 
 func demonstrateWithPooling() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	opts := rawhttp.Options{
-		Scheme:   "https",
-		Host:     "nghttp2.org",
-		Port:     443,
-		Protocol: "http/2",
-		// Note: This library currently creates new connections - connection pooling not yet implemented
-		ConnTimeout: 10 * time.Second,
-		ReadTimeout: 30 * time.Second,
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			MaxConcurrentStreams: 100,
-			EnableCompression:    true,
-			InitialWindowSize:    4194304, // 4MB - production optimized
-			MaxFrameSize:         16384,   // 16KB - RFC compliant
-		},
+		Scheme:          "https",
+		Host:            "nghttp2.org",
+		Port:            443,
+		Protocol:        "http/2",
+		ReuseConnection: true,
+		ConnTimeout:     10 * time.Second,
+		ReadTimeout:     30 * time.Second,
+		HTTP2Settings:   rawhttp.DefaultHTTP2TransportSettings(),
 	}
 
 	request := []byte("GET / HTTP/2\r\nHost: nghttp2.org\r\n\r\n")
@@ -112,15 +106,18 @@ func demonstrateWithPooling() {
 
 		resp, err := sender.Do(ctx, request, opts)
 		if err != nil {
+			if resp != nil {
+				resp.Close()
+			}
 			log.Printf("Request %d failed: %v", i+1, err)
 			continue
 		}
 
 		reqTime := time.Since(reqStart)
-		connTime := resp.Metrics.GetConnectionTime()
+		connTime := resp.Timings.GetConnectionTime()
 
-		// Connection time should be 0 for reused connections
-		if connTime == 0 && i > 0 {
+		// Report reuse from the transport.
+		if resp.ConnectionReused {
 			fmt.Printf("  Request %d: Status %d, Time %v, Connection: REUSED ✅\n",
 				i+1, resp.StatusCode, reqTime)
 		} else {
@@ -128,8 +125,7 @@ func demonstrateWithPooling() {
 				i+1, resp.StatusCode, reqTime, connTime)
 		}
 
-		resp.Body.Close()
-		resp.Raw.Close()
+		resp.Close()
 
 		// Small delay to see the effect
 		time.Sleep(100 * time.Millisecond)
@@ -141,27 +137,26 @@ func demonstrateWithPooling() {
 
 func demonstrateAdvancedPooling() {
 	sender := rawhttp.NewSender()
+	defer sender.Close()
 	ctx := context.Background()
 
 	// Advanced configuration for high-performance scenarios
 	opts := rawhttp.Options{
-		Scheme:   "https",
-		Host:     "httpbin.org",
-		Port:     443,
-		Protocol: "http/2",
-		// ReuseConnection: true, // Connection pooling not yet exposed in main API
-		ConnTimeout: 5 * time.Second,
-		ReadTimeout: 30 * time.Second,
-		HTTP2Settings: &rawhttp.HTTP2Settings{
-			MaxConcurrentStreams: 200,     // Higher concurrency
-			EnableCompression:    true,    // Enable HPACK compression
-			InitialWindowSize:    1048576, // 1MB window for better throughput
-			MaxFrameSize:         32768,   // 32KB frames
-			HeaderTableSize:      8192,    // Larger HPACK table
-		},
+		Scheme:          "https",
+		Host:            "httpbin.org",
+		Port:            443,
+		Protocol:        "http/2",
+		ReuseConnection: true,
+		ConnTimeout:     5 * time.Second,
+		ReadTimeout:     30 * time.Second,
+		HTTP2Settings:   rawhttp.DefaultHTTP2TransportSettings(),
 	}
+	opts.HTTP2Settings.MaxConcurrentStreams = 200
+	opts.HTTP2Settings.InitialWindowSize = 1048576
+	opts.HTTP2Settings.MaxFrameSize = 32768
+	opts.HTTP2Settings.HeaderTableSize = 8192
 
-	// Test different endpoints to verify multiplexing
+	// Send sequential requests to different endpoints on the pooled connection.
 	requests := []struct {
 		name string
 		data []byte
@@ -177,20 +172,21 @@ func demonstrateAdvancedPooling() {
 
 	start := time.Now()
 
-	for i, req := range requests {
+	for _, req := range requests {
 		reqStart := time.Now()
 
 		resp, err := sender.Do(ctx, req.data, opts)
 		if err != nil {
+			if resp != nil {
+				resp.Close()
+			}
 			log.Printf("Request %s failed: %v", req.name, err)
 			continue
 		}
 
 		reqTime := time.Since(reqStart)
-		connTime := resp.Metrics.GetConnectionTime()
-
 		status := "NEW"
-		if connTime == 0 && i > 0 {
+		if resp.ConnectionReused {
 			status = "REUSED ✅"
 		}
 
@@ -207,8 +203,7 @@ func demonstrateAdvancedPooling() {
 			}
 		}
 
-		resp.Body.Close()
-		resp.Raw.Close()
+		resp.Close()
 
 		// Brief pause between requests
 		time.Sleep(50 * time.Millisecond)

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"strings"
 
 	rawhttp "github.com/WhileEndless/go-rawhttp"
 	"github.com/WhileEndless/go-rawhttp/cmd/rawhttp/render"
@@ -15,7 +18,7 @@ const defaultMaxRenderSize = render.DefaultMaxSize
 // handling to the render package. It keeps the streaming + size-gate policy here
 // (the render package operates on a bounded byte slice).
 func renderBody(cfg *Config, resp *rawhttp.Response, w io.Writer, toFile, color, beautifyOn bool) error {
-	if resp.Body == nil {
+	if resp.Body == nil || resp.Method == "HEAD" || resp.StatusCode == 204 || resp.StatusCode == 304 {
 		return nil
 	}
 
@@ -39,15 +42,31 @@ func renderBody(cfg *Config, resp *rawhttp.Response, w io.Writer, toFile, color,
 	if err != nil {
 		return fmt.Errorf("could not read response body: %w", err)
 	}
-	body, err := io.ReadAll(io.LimitReader(r, max))
-	r.Close()
+	defer r.Close()
+	var src io.Reader = r
+	if cfg.compressEnabled() {
+		src = render.DecompressStream(r, contentEncoding(resp.Headers))
+	}
+	body, err := readPreview(src, max)
 	if err != nil {
 		return fmt.Errorf("could not read response body: %w", err)
 	}
+	if int64(len(body)) > max {
+		if !cfg.Silent {
+			fmt.Fprintln(os.Stderr, "rawhttp: decoded body exceeds max-render-size; printing raw")
+		}
+		_, err = io.Copy(w, io.MultiReader(bytes.NewReader(body), src))
+		return err
+	}
 
+	contentType := firstHeader(resp.Headers, "Content-Type")
+	if cfg.PrintBinary && render.LooksBinary(body, contentType) {
+		_, err := io.Copy(w, bytes.NewReader(body))
+		return err
+	}
 	out := render.Render(body,
-		firstHeader(resp.Headers, "Content-Type"),
-		firstHeader(resp.Headers, "Content-Encoding"),
+		contentType,
+		"",
 		render.Options{
 			Color:       color,
 			Beautify:    beautifyOn,
@@ -55,14 +74,14 @@ func renderBody(cfg *Config, resp *rawhttp.Response, w io.Writer, toFile, color,
 			Style:       cfg.Style,
 			MaxSize:     max,
 			PrintBinary: cfg.PrintBinary,
-			Decompress:  cfg.compressEnabled(),
 		})
 
 	if _, err := w.Write(out); err != nil {
 		return err
 	}
 	if len(out) > 0 && out[len(out)-1] != '\n' {
-		_, _ = io.WriteString(w, "\n")
+		_, err := io.WriteString(w, "\n")
+		return err
 	}
 	return nil
 }
@@ -76,7 +95,7 @@ func streamRaw(cfg *Config, resp *rawhttp.Response, w io.Writer) error {
 	var src io.Reader = r
 	if cfg.compressEnabled() {
 		// Hand back decompressed bytes even in raw output (browser/--compressed).
-		src = render.DecompressStream(r, firstHeader(resp.Headers, "Content-Encoding"))
+		src = render.DecompressStream(r, contentEncoding(resp.Headers))
 	}
 	if _, err := io.Copy(w, src); err != nil {
 		return fmt.Errorf("could not write response body: %w", err)
@@ -88,4 +107,22 @@ func streamRaw(cfg *Config, resp *rawhttp.Response, w io.Writer) error {
 // the response. On by default (browser-like); --no-compressed turns it off.
 func (c *Config) compressEnabled() bool {
 	return c.Compressed && !c.NoCompressed
+}
+
+func contentEncoding(headers map[string][]string) string {
+	for name, values := range headers {
+		if strings.EqualFold(name, "Content-Encoding") {
+			return strings.Join(values, ",")
+		}
+	}
+	return ""
+}
+
+// Read one byte beyond the display limit so a complete body exactly at the
+// limit remains distinguishable from a prefix of a larger one.
+func readPreview(r io.Reader, max int64) ([]byte, error) {
+	if max < math.MaxInt64 {
+		max++
+	}
+	return io.ReadAll(io.LimitReader(r, max))
 }
